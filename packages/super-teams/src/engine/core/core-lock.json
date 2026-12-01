@@ -2,7 +2,7 @@
   "coreVersion": "0.19.3",
   "protocol": "superagent-delivery-v0.19",
   "fileCount": 12,
-  "bundleSha256": "2b0336905257e20deec4a808b92d9a36a6700b63116be884ed3492fcaa353955",
+  "bundleSha256": "e755867bda36c9d006fa5e8a9e3b68e2b966daffaa4d1ff2c4218d1e1d22acaa",
   "files": {
     "index.mjs": "bc0eedfe32e88ccd04346010ae4495e762de4a69a838149ea4e64d16fa161ffb",
     "src/bench-harness.mjs": "1fb9e3a787c533e2fb8ffdf757298cc1e9fed86a73edb1c6913f3a1b60710a23",
@@ -14,7 +14,7 @@
     "src/git-worktree.mjs": "1060174b0ff486fa6f3ec513ce0e6d7d48aa3c70e734226c0b13501d5f3c3058",
     "src/github-readonly.mjs": "7bc6689ce2fee693cf7fad73aa5d7689a31c5232ff0f5ba0fb29aad44c46c9a8",
     "src/goal-criteria.mjs": "e0a769201a8a54ce5dcf52c62fd707de6c37a7c5d108fdfd1251f16a70e0ff9d",
-    "src/process-isolation.mjs": "40001dd16df6f261d68663ee083eb6d952637ac81fc3c8f3c0be82fca7883508",
+    "src/process-isolation.mjs": "26184230175854612a4d2495cc0cc434ca867efec72f1baf5908ad97de709363",
     "src/remote-delivery.mjs": "3947d7562b662ed3e7adecf804cda3b76ae90855b81f53cc8e50af66ce74e1b4"
   }
 }

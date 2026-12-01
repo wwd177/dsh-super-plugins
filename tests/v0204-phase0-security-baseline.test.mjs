@@ -741,4 +741,35 @@ test('v0.20.4 DSH Phase 0 round3: tail-window >4096B URL secret, truncated PEM/s
 
   const inlineEndPem = '-----BEGIN RSA PRIVATE KEY-----\nSECRET1\ninline -----END RSA PRIVATE KEY----- text\nSTILL_SECRET';
   assert.equal(redactSecretsInText(inlineEndPem), '[REDACTED_SECRET]');
+
+  // Exact output checks for double/triple JSON quotes + truncation, trailing backslash values, and shallower outer delimiters
+  const MARK = '[REDACTED_SECRET]';
+  assert.equal(redactSecretsInText('{\\"API_KEY\\":\\"A\\\\\\"B'), `{\\"API_KEY\\":\\"${MARK}`);
+
+  const dblEndBs = JSON.stringify(JSON.stringify({ API_KEY: 'A"B\\' }));
+  const redDblEndBs = redactSecretsInText(dblEndBs);
+  assert.equal(redDblEndBs, JSON.stringify(JSON.stringify({ API_KEY: MARK })));
+  assert.deepEqual(JSON.parse(JSON.parse(redDblEndBs)), { API_KEY: MARK });
+
+  const dblMidBs = JSON.stringify(JSON.stringify({ API_KEY: 'A"B\\', PUBLIC_OK: 'keep' }));
+  assert.equal(redactSecretsInText(dblMidBs), JSON.stringify(JSON.stringify({ API_KEY: MARK, PUBLIC_OK: 'keep' })));
+
+  const dblRun7Run5 = JSON.stringify(JSON.stringify({ API_KEY: 'A\\"B', TOKEN: '\\', OK: '1' }));
+  assert.equal(redactSecretsInText(dblRun7Run5), JSON.stringify(JSON.stringify({ API_KEY: MARK, TOKEN: MARK, OK: '1' })));
+
+  const triMidBs = JSON.stringify(JSON.stringify(JSON.stringify({ API_KEY: 'A"B\\', PUBLIC_OK: 'keep' })));
+  assert.equal(redactSecretsInText(triMidBs), JSON.stringify(JSON.stringify(JSON.stringify({ API_KEY: MARK, PUBLIC_OK: 'keep' }))));
+
+  assert.equal(
+    redactSecretsInText(JSON.stringify({ outer: '{\\"API_KEY\\":\\"A\\\\\\"B' })),
+    JSON.stringify({ outer: `{\\"API_KEY\\":\\"${MARK}` }),
+  );
+  assert.equal(
+    redactSecretsInText(JSON.stringify(JSON.stringify({ outer: '{\\"API_KEY\\":\\"A\\\\\\"B' }))),
+    JSON.stringify(JSON.stringify({ outer: `{\\"API_KEY\\":\\"${MARK}` })),
+  );
+  const outerDeepBs = JSON.stringify(JSON.stringify({ outer: '{\\"API_KEY\\":\\"A\\\\\\"B\\' }));
+  const redOuterDeepBs = redactSecretsInText(outerDeepBs);
+  assert.equal(redOuterDeepBs, JSON.stringify(JSON.stringify({ outer: `{\\"API_KEY\\":\\"${MARK}` })));
+  assert.deepEqual(JSON.parse(JSON.parse(redOuterDeepBs)), { outer: `{\\"API_KEY\\":\\"${MARK}` });
 });

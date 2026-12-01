@@ -183,25 +183,52 @@ function redactKeyValueSecrets(text) {
       if (valStart + bs < text.length && (text[valStart + bs] === '"' || text[valStart + bs] === "'")) {
         const q = text[valStart + bs];
         const escToken = text.slice(valStart, valStart + bs + 1);
+        const innerStart = valStart + escToken.length;
+        const isJsonDepth = ((bs + 1) & bs) === 0; // 1(2层), 3(3层), 7(4层)
         let escEnd = -1;
-        if ((unclosedLimit.get(escToken) ?? -1) <= valStart) {
-          let j = valStart + escToken.length;
+        let fallbackEnd = -1;
+        const cachedLimit = unclosedLimit.get(escToken);
+        if (cachedLimit !== undefined && cachedLimit >= innerStart) {
+          fallbackEnd = cachedLimit;
+        } else {
+          let j = innerStart;
           while (j < text.length) {
             const ch = text[j];
-            if (ch === '\r' || ch === '\n' || ch === q) break;
+            if (ch === '\r' || ch === '\n' || ch === q) {
+              fallbackEnd = j;
+              break;
+            }
             if (ch === '\\') {
               let run = 1;
               while (j + run < text.length && text[j + run] === '\\') run++;
               if (j + run < text.length && text[j + run] === q) {
+                if (isJsonDepth) {
+                  if (((run + 1) & bs) === 0) {
+                    const qCount = (run + 1) / (bs + 1);
+                    if ((qCount & 1) === 1) {
+                      // 当前层合法闭引号（含值末尾字面反斜杠，如双层 run=5、三层 run=11）
+                      escEnd = j + run - bs;
+                      break;
+                    }
+                    // 当前层值内字面引号（如双层 run=3/7、三层 run=7/15）
+                    j += run + 1;
+                    continue;
+                  }
+                  // 更浅外层的闭引号：保留外层定界符 (outerBs 个 '\' + q)，前段反斜杠归入未闭合密值遮盖
+                  const outerStep = (run + 1) & -(run + 1);
+                  const outerBs = outerStep - 1;
+                  fallbackEnd = j + run - outerBs;
+                  break;
+                }
                 if (run === bs) {
                   escEnd = j;
                   break;
                 }
                 if (run > bs) {
-                  // 更深层转义属于值内字面引号（如双层 JSON 定界内的 \\\"），连同引号跳过
                   j += run + 1;
                   continue;
                 }
+                fallbackEnd = j;
                 break;
               }
               j += run;
@@ -209,10 +236,13 @@ function redactKeyValueSecrets(text) {
             }
             j++;
           }
-          if (escEnd < 0) unclosedLimit.set(escToken, j);
+          if (escEnd < 0) {
+            if (fallbackEnd < 0) fallbackEnd = j;
+            unclosedLimit.set(escToken, fallbackEnd);
+          }
         }
-        if (escEnd >= valStart + escToken.length) {
-          const inner = text.slice(valStart + escToken.length, escEnd);
+        if (escEnd >= innerStart) {
+          const inner = text.slice(innerStart, escEnd);
           if (inner.length >= 1 && inner !== REDACTED_MARKER) {
             if (!out) out = [];
             if (valStart > outPos) out.push(text.slice(outPos, valStart));
@@ -222,27 +252,32 @@ function redactKeyValueSecrets(text) {
           }
           continue;
         }
-        const innerStart = valStart + escToken.length;
-        let bareEnd = innerStart;
-        while (bareEnd < text.length && text[bareEnd] !== '\r' && text[bareEnd] !== '\n' && text[bareEnd] !== q) bareEnd++;
-        const innerBare = text.slice(innerStart, bareEnd);
+        const innerBare = text.slice(innerStart, fallbackEnd);
         if (innerBare.length >= 1 && innerBare !== REDACTED_MARKER) {
           if (!out) out = [];
           if (innerStart > outPos) out.push(text.slice(outPos, innerStart));
           out.push(REDACTED_MARKER);
-          outPos = bareEnd;
+          outPos = fallbackEnd;
           keyRe.lastIndex = outPos;
         }
         continue;
       }
     }
     if (firstCh === '"' || firstCh === "'") {
+      const innerStart = valStart + 1;
       let closeIdx = -1;
-      if ((unclosedLimit.get(firstCh) ?? -1) <= valStart) {
-        let j = valStart + 1;
+      let fallbackEnd = -1;
+      const cachedLimit = unclosedLimit.get(firstCh);
+      if (cachedLimit !== undefined && cachedLimit >= innerStart) {
+        fallbackEnd = cachedLimit;
+      } else {
+        let j = innerStart;
         while (j < text.length) {
           const ch = text[j];
-          if (ch === '\r' || ch === '\n') break;
+          if (ch === '\r' || ch === '\n') {
+            fallbackEnd = j;
+            break;
+          }
           if (ch === '\\') {
             if (j + 1 < text.length && text[j + 1] !== '\r' && text[j + 1] !== '\n') j += 2;
             else j++;
@@ -254,10 +289,13 @@ function redactKeyValueSecrets(text) {
           }
           j++;
         }
-        if (closeIdx < 0) unclosedLimit.set(firstCh, j);
+        if (closeIdx < 0) {
+          if (fallbackEnd < 0) fallbackEnd = j;
+          unclosedLimit.set(firstCh, fallbackEnd);
+        }
       }
       if (closeIdx >= 0) {
-        const inner = text.slice(valStart + 1, closeIdx);
+        const inner = text.slice(innerStart, closeIdx);
         if (inner.length >= 1 && inner !== REDACTED_MARKER) {
           if (!out) out = [];
           if (valStart > outPos) out.push(text.slice(outPos, valStart));
@@ -267,15 +305,12 @@ function redactKeyValueSecrets(text) {
         }
         continue;
       }
-      const innerStart = valStart + 1;
-      let bareEnd = innerStart;
-      while (bareEnd < text.length && text[bareEnd] !== '\r' && text[bareEnd] !== '\n') bareEnd++;
-      const innerBare = text.slice(innerStart, bareEnd);
+      const innerBare = text.slice(innerStart, fallbackEnd);
       if (innerBare.length >= 1 && innerBare !== REDACTED_MARKER) {
         if (!out) out = [];
         if (innerStart > outPos) out.push(text.slice(outPos, innerStart));
         out.push(REDACTED_MARKER);
-        outPos = bareEnd;
+        outPos = fallbackEnd;
         keyRe.lastIndex = outPos;
       }
       continue;
