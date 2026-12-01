@@ -728,4 +728,17 @@ test('v0.20.4 DSH Phase 0 round3: tail-window >4096B URL secret, truncated PEM/s
   assert.ok(Date.now() - tMany < 500);
   assert.equal(redMany.includes('abc'), false);
   assert.equal(redMany.includes('xyz'), false);
+
+  const nestedQuote = JSON.stringify({ m: JSON.stringify({ PGPASSWORD: 'A"B' }) });
+  const redNestedQuote = redactSecretsInText(nestedQuote);
+  assert.equal(JSON.parse(JSON.parse(redNestedQuote).m).PGPASSWORD, '[REDACTED_SECRET]');
+
+  assert.equal(redactSecretsInText('PGPASSWORD="A B'), 'PGPASSWORD="[REDACTED_SECRET]');
+
+  const bsLf = redactSecretsInText('PGPASSWORD="foo\\\nAPI_KEY="barSecret99"');
+  assert.equal(bsLf.includes('foo'), false);
+  assert.equal(bsLf.includes('barSecret99'), false);
+
+  const inlineEndPem = '-----BEGIN RSA PRIVATE KEY-----\nSECRET1\ninline -----END RSA PRIVATE KEY----- text\nSTILL_SECRET';
+  assert.equal(redactSecretsInText(inlineEndPem), '[REDACTED_SECRET]');
 });

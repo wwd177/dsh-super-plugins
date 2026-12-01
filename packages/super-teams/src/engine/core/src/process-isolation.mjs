@@ -129,7 +129,20 @@ function redactPemPrivateKeys(text) {
     }
 
     const expectedFooter = rawHdr.replace('-----BEGIN ', '-----END ');
-    const endIdx = text.indexOf(expectedFooter, hdrEnd + 5);
+    let searchFrom = hdrEnd + 5;
+    let endIdx = -1;
+    while (searchFrom < text.length) {
+      const cand = text.indexOf(expectedFooter, searchFrom);
+      if (cand < 0) break;
+      const startOk = cand === 0 || text[cand - 1] === '\n' || text[cand - 1] === '\r';
+      const after = cand + expectedFooter.length;
+      const endOk = after === text.length || text[after] === '\n' || text[after] === '\r';
+      if (startOk && endOk) {
+        endIdx = cand;
+        break;
+      }
+      searchFrom = cand + expectedFooter.length;
+    }
     if (!out) out = [];
     if (idx > outPos) out.push(text.slice(outPos, idx));
     out.push(REDACTED_MARKER);
@@ -177,12 +190,21 @@ function redactKeyValueSecrets(text) {
             const ch = text[j];
             if (ch === '\r' || ch === '\n' || ch === q) break;
             if (ch === '\\') {
-              if (text.startsWith(escToken, j)) {
-                escEnd = j;
+              let run = 1;
+              while (j + run < text.length && text[j + run] === '\\') run++;
+              if (j + run < text.length && text[j + run] === q) {
+                if (run === bs) {
+                  escEnd = j;
+                  break;
+                }
+                if (run > bs) {
+                  // 更深层转义属于值内字面引号（如双层 JSON 定界内的 \\\"），连同引号跳过
+                  j += run + 1;
+                  continue;
+                }
                 break;
               }
-              j++;
-              while (j < text.length && text[j] === '\\') j++;
+              j += run;
               continue;
             }
             j++;
@@ -202,7 +224,7 @@ function redactKeyValueSecrets(text) {
         }
         const innerStart = valStart + escToken.length;
         let bareEnd = innerStart;
-        while (bareEnd < text.length && !/[\s,;'"\r\n}\\]/.test(text[bareEnd])) bareEnd++;
+        while (bareEnd < text.length && text[bareEnd] !== '\r' && text[bareEnd] !== '\n' && text[bareEnd] !== q) bareEnd++;
         const innerBare = text.slice(innerStart, bareEnd);
         if (innerBare.length >= 1 && innerBare !== REDACTED_MARKER) {
           if (!out) out = [];
@@ -222,7 +244,8 @@ function redactKeyValueSecrets(text) {
           const ch = text[j];
           if (ch === '\r' || ch === '\n') break;
           if (ch === '\\') {
-            j += 2;
+            if (j + 1 < text.length && text[j + 1] !== '\r' && text[j + 1] !== '\n') j += 2;
+            else j++;
             continue;
           }
           if (ch === firstCh) {
@@ -246,7 +269,7 @@ function redactKeyValueSecrets(text) {
       }
       const innerStart = valStart + 1;
       let bareEnd = innerStart;
-      while (bareEnd < text.length && !/[\s,;'"\r\n}]/.test(text[bareEnd])) bareEnd++;
+      while (bareEnd < text.length && text[bareEnd] !== '\r' && text[bareEnd] !== '\n') bareEnd++;
       const innerBare = text.slice(innerStart, bareEnd);
       if (innerBare.length >= 1 && innerBare !== REDACTED_MARKER) {
         if (!out) out = [];
