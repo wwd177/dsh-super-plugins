@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.20.4-dsh.1 (SuperAgent `1.25.4-dsh.1` / Super Teams `0.17.4-dsh.1` / Shared Core `0.19.3` / Installer Skill `1.4.0`)
+
+Completes Phase 0 security boundary isolation, baseline edge-case closures, documentation drift prevention, and clean-package verification across both hosts:
+
+- **Shared Core `0.19.3` Zero-Inheritance Credential Boundary & Candidate Guards (`process-isolation.mjs`, `env-recipe.mjs`, `delivery-service.mjs`)**:
+  - Adds `isSecretEnvKey`, `collectHostSecretValues`, `redactSecretsInText`, and `redactSecretsInBuffer` covering `DEEPSEEK_*`, `OPENAI_*`, `ANTHROPIC_*`, GitHub/NPM/Cloud tokens, and sensitive suffixes (`*_API_KEY`, `*_TOKEN`, `*_SECRET`, `*_PASSWORD`, `*_CREDENTIAL`).
+  - Hardens `buildIsolatedTestEnv` to reject (`SECRET_ENV_FORBIDDEN`) or strip secret keys even when passed via `extraEnv`, blocks secret `envVars` in `approveEnvRecipe`, and redacts worktree service failure logs.
+  - Fixes `createCandidate` in both `delivery-service.mjs` and `engine.mjs` so explicit `taskIds: []` throws `EMPTY_TASK_SELECTION` instead of silently expanding to all accepted team tasks.
+- **Engine & Verification Redaction (`verification.mjs`, `engine.mjs`)**:
+  - Passes `extraEnv` cleanly through `buildIsolatedTestEnv`, redacts verification stdout/stderr evidence files, previews, and error messages, and scrubs secrets before persisting `task.error`/`task.runtimeError` or assembling `rework()` prompt context packets.
+- **Documentation Anti-Drift & Clean Package CI (`verify-release-manifest.mjs`, `verify-clean-package.mjs`, `docs/ci-workflow.example.yml`, `README*.md`)**:
+  - Updates benchmark links in `README.md` and `README.en.md` to `docs/benchmarks/live-benchmark-v0.20.1.md`, adds automated relative-link and latest-benchmark anti-drift checks to `verify-release-manifest.mjs` and `build-release.mjs`, and adds isolated clean-directory package testing in `scripts/verify-clean-package.mjs` and the reference 3-OS GitHub Actions workflow.
+
 ## v0.20.3-dsh.1 (SuperAgent `1.25.3-dsh.1` / Super Teams `0.17.3-dsh.1` / Shared Core `0.19.2` / Installer Skill `1.4.0`)
 
 Completes a full dual-ecosystem bug hunt, security hardening, and reliability polish across Shared Core `0.19.2`, DSH Engine/Adapter/HTTP/UI, and cross-platform installer:

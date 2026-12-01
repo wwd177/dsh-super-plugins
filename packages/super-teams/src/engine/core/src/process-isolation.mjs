@@ -12,8 +12,104 @@ export const SAFE_TEST_ENV_KEYS = Object.freeze([
 export const SECRET_ENV_PREFIXES = Object.freeze([
   'GH_', 'GITHUB_', 'GIT_ASKPASS', 'NPM_TOKEN', 'AWS_', 'AZURE_', 'GCP_', 'GOOGLE_',
   'OPENAI_', 'ANTHROPIC_', 'DEEPSEEK_', 'HF_', 'DOCKER_', 'PYPI_', 'CARGO_REGISTRY_TOKEN',
-  'SSH_', 'PGPASSWORD', 'DATABASE_URL',
+  'SSH_', 'PGPASSWORD', 'DATABASE_URL', 'SECRET_', 'TOKEN_', 'API_KEY',
 ]);
+
+export const SECRET_ENV_KEY_PATTERN = /(?:^|_)(?:API_?KEY|ACCESS_?KEY|SECRET_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|AUTH_?TOKEN|BEARER)(?:$|_)/i;
+
+/**
+ * 判定环境变量名是否属于敏感凭据或密钥键名。
+ * 对 CODEX_ / DSH_ 前缀仅拦截明确包含凭据词段的键，避免误杀非敏感配置路径变量。
+ */
+export function isSecretEnvKey(key) {
+  if (typeof key !== 'string' || !key.trim()) return false;
+  const upper = key.trim().toUpperCase();
+  if (SECRET_ENV_PREFIXES.some(prefix => upper.startsWith(prefix))) return true;
+  if ((upper.startsWith('CODEX_') || upper.startsWith('DSH_')) && /(?:KEY|TOKEN|SECRET|PASS|CREDENTIAL|AUTH|BEARER)/.test(upper)) {
+    return true;
+  }
+  return SECRET_ENV_KEY_PATTERN.test(upper);
+}
+
+/**
+ * 采集宿主环境中所有命中敏感键名且长度不小于 8 的真实凭据值（按长度降序去重），用于测试与重工上下文精准脱敏。
+ */
+export function collectHostSecretValues(sourceEnv = process.env) {
+  if (!sourceEnv || typeof sourceEnv !== 'object') return [];
+  const collected = new Set();
+  for (const [key, rawVal] of Object.entries(sourceEnv)) {
+    if (!isSecretEnvKey(key) || typeof rawVal !== 'string') continue;
+    const trimmed = rawVal.trim();
+    if (trimmed.length >= 8) collected.add(trimmed);
+    if (rawVal.length >= 8 && rawVal !== trimmed) collected.add(rawVal);
+  }
+  return [...collected].sort((a, b) => b.length - a.length);
+}
+
+const REDACTED_MARKER = '[REDACTED_SECRET]';
+
+const GENERIC_SECRET_PATTERNS = Object.freeze([
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+  /\bsk-[A-Za-z0-9_-]{16,}\b/g,
+  /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
+  /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
+  /\bAKIA[0-9A-Z]{16}\b/g,
+]);
+
+/**
+ * 对文本执行双层凭据脱敏（精确匹配宿主敏感环境变量原值及其常见编码形式 + 常见密钥前缀与键值模式）。
+ */
+export function redactSecretsInText(input, { secretValues = null, sourceEnv = process.env } = {}) {
+  if (input === null || input === undefined) return '';
+  let text = typeof input === 'string' ? input : String(input);
+  if (!text) return text;
+
+  const baseValues = Array.isArray(secretValues) ? secretValues : collectHostSecretValues(sourceEnv);
+  const variants = new Set();
+  for (const raw of baseValues) {
+    if (typeof raw !== 'string' || raw.length < 8) continue;
+    variants.add(raw);
+    try {
+      const uriEncoded = encodeURIComponent(raw);
+      if (uriEncoded.length >= 8) variants.add(uriEncoded);
+    } catch {}
+    try {
+      const jsonEscaped = JSON.stringify(raw).slice(1, -1);
+      if (jsonEscaped.length >= 8) variants.add(jsonEscaped);
+    } catch {}
+  }
+
+  for (const needle of [...variants].sort((a, b) => b.length - a.length)) {
+    if (text.includes(needle)) {
+      text = text.split(needle).join(REDACTED_MARKER);
+    }
+  }
+
+  for (const pattern of GENERIC_SECRET_PATTERNS) {
+    text = text.replace(pattern, REDACTED_MARKER);
+  }
+  text = text.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/-]{16,}=*/gi, `$1 ${REDACTED_MARKER}`);
+  text = text.replace(
+    /(\b[A-Za-z0-9_]*(?:API_?KEY|API_?TOKEN|ACCESS_?KEY|SECRET_?KEY|PRIVATE_?KEY|AUTH_?TOKEN|PASSWORD|PASSWD|CREDENTIAL|SECRET|DEEPSEEK_[A-Za-z0-9_]*|OPENAI_[A-Za-z0-9_]*|ANTHROPIC_[A-Za-z0-9_]*|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN)\b["']?\s*[:=]\s*)(?:(["'])([^"'\r\n]{6,})\2|([^\s,;'"\r\n}]{6,}))/gi,
+    (match, prefix, quote, quotedVal, bareVal) => {
+      const rawVal = quotedVal ?? bareVal ?? '';
+      if (rawVal === REDACTED_MARKER) return match;
+      return `${prefix}${quote ? `${quote}${REDACTED_MARKER}${quote}` : REDACTED_MARKER}`;
+    },
+  );
+  return text;
+}
+
+/**
+ * 对文本流 Buffer 进行脱敏；若无敏感匹配或为空直接返回原 Buffer，避免无意义改写。
+ */
+export function redactSecretsInBuffer(buf, opts = {}) {
+  const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf ?? '');
+  if (!raw.length || raw.includes(0)) return raw;
+  const text = raw.toString('utf8');
+  const redacted = redactSecretsInText(text, opts);
+  return redacted === text ? raw : Buffer.from(redacted, 'utf8');
+}
 
 /**
  * 强杀指定 PID 的整棵进程树（Windows 使用 taskkill /T /F；POSIX 使用负 PID 进程组）。
@@ -87,6 +183,8 @@ export function buildIsolatedTestEnv(testTmpDir, {
   toolchainRoots = [],
   stripPersonalPathEntries = false,
   preserveElectronAsNode = false,
+  rejectSecretExtraEnv = true,
+  stripSecretExtraEnv = false,
 } = {}) {
   if (!testTmpDir || typeof testTmpDir !== 'string') {
     throw new Error('testTmpDir is required to build an isolated test environment');
@@ -141,7 +239,7 @@ export function buildIsolatedTestEnv(testTmpDir, {
       if (val === undefined) continue;
       const upper = key.toUpperCase();
       if (!allowedUpper.has(upper)) continue;
-      if (SECRET_ENV_PREFIXES.some(prefix => upper.startsWith(prefix))) continue;
+      if (isSecretEnvKey(key)) continue;
       if (process.platform === 'win32' ? upper === 'PATH' : key === 'PATH') {
         if (!inheritedPath && val) inheritedPath = String(val);
         continue;
@@ -187,6 +285,16 @@ export function buildIsolatedTestEnv(testTmpDir, {
     }
 
     for (const [key, val] of Object.entries(extraEnv ?? {})) {
+      if (isSecretEnvKey(key)) {
+        if (!stripSecretExtraEnv && rejectSecretExtraEnv) {
+          throw Object.assign(
+            new Error(`Refusing to inject secret environment variable into isolated process: ${key}`),
+            { code: 'SECRET_ENV_FORBIDDEN', key },
+          );
+        }
+        delete env[key];
+        continue;
+      }
       if (val === undefined || val === null) delete env[key];
       else env[key] = String(val);
     }
@@ -240,9 +348,10 @@ export function probeHostIsolationPosture({ dedicatedAccountEnvVar = 'SUPERAGENT
     platform: process.platform,
     arch: process.arch,
     isolationLevel: dedicatedAccount ? 'os_account_isolated' : 'env_and_config_isolated_same_os_user',
+    credentialBoundary: 'env_whitelist_plus_output_redaction',
     boundaryDisclosure: dedicatedAccount
-      ? 'Verification commands run under a dedicated low-privilege OS execution identity.'
-      : 'Environment variables, HOME/USERPROFILE/APPDATA, Git config, and npm config are isolated per verification run, but child processes still execute under the same OS user identity (Windows Credential Manager / DPAPI and readable absolute host paths require a dedicated low-privilege OS user or ephemeral VM for strong OS boundary).',
+      ? 'Verification commands run under a dedicated low-privilege OS execution identity with strict env whitelist and output redaction.'
+      : 'API credentials remain confined to adapter processes: verification and worktree service child processes inherit only whitelisted environment variables with isolated HOME/USERPROFILE/APPDATA/Git/npm configs and automatic output/retry secret redaction, while still executing under the same OS user identity (strong OS/kernel isolation requires a dedicated low-privilege OS account or container/VM).',
     processTreeCleanup: process.platform === 'win32' ? 'taskkill_tree' : 'process_group_sigkill',
     toolchains,
     measuredAt: new Date().toISOString(),

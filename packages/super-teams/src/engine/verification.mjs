@@ -10,7 +10,7 @@ import {
   sealCandidateAndDiff,
   storeGitPatch,
 } from './git-worktree.mjs';
-import { buildIsolatedTestEnv, killProcessTree } from './core/src/process-isolation.mjs';
+import { buildIsolatedTestEnv, killProcessTree, redactSecretsInBuffer, redactSecretsInText } from './core/src/process-isolation.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const outputLimit = 1024 * 1024;
@@ -228,8 +228,8 @@ function sourceScript(store, check) {
 
 export function validateTestSource(store, check) { if (check.type === 'node_test') sourceScript(store, check); }
 
-function buildSanitizedTestEnv(testTmpDir) {
-  return buildIsolatedTestEnv(testTmpDir, { preserveElectronAsNode: true });
+function buildSanitizedTestEnv(testTmpDir, opts = {}) {
+  return buildIsolatedTestEnv(testTmpDir, { ...opts, preserveElectronAsNode: true });
 }
 
 function resolveWindowsNpmLaunch(args) {
@@ -362,8 +362,8 @@ async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, t
   let iso = null;
   let bytes = 0, reason = null, code = null, signal = null;
   try {
-    iso = buildSanitizedTestEnv(testTmpDir);
-    const env = { ...iso.env, ...extraEnv };
+    iso = buildSanitizedTestEnv(testTmpDir, { extraEnv });
+    const env = iso.env;
     await new Promise(resolve => {
       const child = spawn(exec, argv, {
         cwd,
@@ -405,11 +405,13 @@ async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, t
   }
   const rawBuffers = {};
   const output = Object.fromEntries(Object.entries(files).map(([stream, file]) => {
-    const data = fs.readFileSync(file);
+    const rawData = fs.readFileSync(file);
+    const data = redactSecretsInBuffer(rawData);
+    if (data !== rawData) fs.writeFileSync(file, data);
     rawBuffers[stream] = data;
-    return [stream, { file, bytes: data.length, sha256: hash(data), preview: data.subarray(0, 4096).toString('utf8'), truncated: data.length > 4096 }];
+    return [stream, { file, bytes: data.length, sha256: hash(data), preview: redactSecretsInText(data.subarray(0, 4096).toString('utf8')), truncated: data.length > 4096 }];
   }));
-  return { code, signal, reason, output, rawBuffers };
+  return { code, signal, reason: reason ? redactSecretsInText(reason) : null, output, rawBuffers };
 }
 
 async function runNodeTest({ cwd, check, sourceStore, evidenceDir, filename }) {
@@ -425,7 +427,7 @@ async function runNodeTest({ cwd, check, sourceStore, evidenceDir, filename }) {
   let reason = run.reason;
   const evidence = { sourceId: check.sourceId, scriptSha256: check.sha256, exitCode: run.code, signal: run.signal, output: run.output, outputLimitBytes: outputLimit, outputComplete: reason === null };
   try { sourceScript(sourceStore, check); } catch (error) { reason = error.message; }
-  if (reason || run.code !== 0) throw Object.assign(new Error(reason ?? `node_test exited with code ${run.code}`), { evidence });
+  if (reason || run.code !== 0) throw Object.assign(new Error(redactSecretsInText(reason ?? `node_test exited with code ${run.code}`)), { evidence });
   return evidence;
 }
 
@@ -457,7 +459,7 @@ export async function runCommandTest({ cwd, check, evidenceDir }) {
     outputLimitBytes: outputLimit,
     outputComplete: run.reason === null,
   };
-  if (reason || run.code !== 0) throw Object.assign(new Error(reason ?? `command_test (${cmd}) exited with code ${run.code}`), { evidence });
+  if (reason || run.code !== 0) throw Object.assign(new Error(redactSecretsInText(reason ?? `command_test (${cmd}) exited with code ${run.code}`)), { evidence });
   return evidence;
 }
 
@@ -479,7 +481,7 @@ export async function runStandaloneCheck({ cwd, check, sourceStore, evidenceDir 
         evidenceDir,
       });
       const evidence = { exitCode: run.code, signal: run.signal, output: run.output, outputLimitBytes: outputLimit, outputComplete: run.reason === null };
-      if (run.reason || run.code !== 0) throw Object.assign(new Error(run.reason ?? `node_test exited with code ${run.code}`), { evidence });
+      if (run.reason || run.code !== 0) throw Object.assign(new Error(redactSecretsInText(run.reason ?? `node_test exited with code ${run.code}`)), { evidence });
       return evidence;
     }
     return runNodeTest({ cwd, check, sourceStore, evidenceDir, filename });
@@ -622,7 +624,8 @@ export async function verifyArtifacts({ task, sourceStore, evidenceDir, dataDir 
         if (check.type === 'command_test') evidence = await runCommandTest({ cwd: evalCwd, check, evidenceDir });
         if (record && (await hashArtifact(secureFile(evalCwd, check.path))).sha256 !== record.sha256) throw new Error('Artifact changed during verification');
       } catch (error) {
-        checks.push({ type: check.type, path: check.path ?? '.', passed: false, error: error.message, ...((error.evidence ?? evidence) ? { evidence: error.evidence ?? evidence } : {}) });
+        const redactedErr = redactSecretsInText(error.message);
+        checks.push({ type: check.type, path: check.path ?? '.', passed: false, error: redactedErr, ...((error.evidence ?? evidence) ? { evidence: error.evidence ?? evidence } : {}) });
         throw error;
       }
       if (record) {
@@ -665,7 +668,8 @@ export async function verifyArtifacts({ task, sourceStore, evidenceDir, dataDir 
 
     return result();
   } catch (error) {
-    error.verification = { ...result(), status: 'failed', passed: false, error: error.message };
+    const safeMsg = redactSecretsInText(error.message);
+    error.verification = { ...result(), status: 'failed', passed: false, error: safeMsg };
     throw error;
   } finally {
     if (verifyExportDir && fs.existsSync(verifyExportDir)) {

@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
+import { pathToFileURL } from 'node:url';
 
 function parseArgs(argv) {
   const opts = { repo: process.cwd(), zip: '', remote: '' };
@@ -18,9 +19,9 @@ function parseArgs(argv) {
   return opts;
 }
 
-const sha256 = buf => crypto.createHash('sha256').update(buf).digest('hex');
+export const sha256 = buf => crypto.createHash('sha256').update(buf).digest('hex');
 
-function readZipEntries(zipPath) {
+export function readZipEntries(zipPath) {
   const buf = fs.readFileSync(zipPath);
   let eocdOffset = -1;
   const minOffset = Math.max(0, buf.length - 65557);
@@ -62,64 +63,135 @@ function readZipEntries(zipPath) {
   return rawEntries;
 }
 
-const opts = parseArgs(process.argv.slice(2));
-const git = (args, encoding) => execFileSync('git', args, { cwd: opts.repo, encoding: encoding ?? 'buffer', maxBuffer: 64 * 1024 * 1024 });
-
-const dirty = git(['status', '--porcelain'], 'utf8').trim();
-assert.equal(dirty, '', `Working tree must be clean before verifying release manifest:\n${dirty}`);
-
-const commit = git(['rev-parse', 'HEAD'], 'utf8').trim();
-const blobManifestBuf = git(['cat-file', 'blob', `${commit}:SHA256SUMS.json`]);
-const manifest = JSON.parse(blobManifestBuf.toString('utf8'));
-const manifestPaths = Object.keys(manifest.files || {}).sort();
-
-const lsOut = git(['ls-tree', '-r', '-z', '--name-only', commit]).toString('utf8');
-const trackedPaths = lsOut.split('\0').filter(p => p && p !== 'SHA256SUMS.json').sort();
-
-assert.deepEqual(manifestPaths, trackedPaths, 'SHA256SUMS.json path set must match git ls-tree HEAD exactly');
-
-for (const rel of trackedPaths) {
-  const expected = manifest.files[rel];
-  const blobHash = sha256(git(['cat-file', 'blob', `${commit}:${rel}`]));
-  assert.equal(blobHash, expected, `Git blob SHA-256 mismatch at ${commit}:${rel}`);
-  const diskHash = sha256(fs.readFileSync(path.join(opts.repo, rel)));
-  assert.equal(diskHash, expected, `Checked-out working file SHA-256 mismatch: ${rel}`);
+function parseSemverTuple(name) {
+  const m = /^live-benchmark-v(\d+)\.(\d+)\.(\d+)\.md$/.exec(name);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3])];
 }
 
-let matchedZip = 0;
-if (opts.zip) {
-  const entries = readZipEntries(opts.zip);
-  const firstKey = entries.keys().next().value || '';
-  const prefix = firstKey.includes('/') ? `${firstKey.split('/')[0]}/` : '';
-  const zipMap = new Map();
-  for (const [k, v] of entries) {
-    assert.ok(prefix === '' || k.startsWith(prefix), `Unexpected ZIP root entry ${k}`);
-    zipMap.set(prefix ? k.slice(prefix.length) : k, v);
+function compareSemverDesc(a, b) {
+  const ta = parseSemverTuple(a);
+  const tb = parseSemverTuple(b);
+  for (let i = 0; i < 3; i++) {
+    if (tb[i] !== ta[i]) return tb[i] - ta[i];
   }
-  assert.ok(zipMap.has('SHA256SUMS.json'), 'ZIP missing SHA256SUMS.json');
-  assert.equal(sha256(zipMap.get('SHA256SUMS.json')), sha256(blobManifestBuf), 'ZIP SHA256SUMS.json differs from committed SHA256SUMS.json');
+  return 0;
+}
 
-  const zipPaths = [...zipMap.keys()].filter(p => p !== 'SHA256SUMS.json').sort();
-  assert.deepEqual(zipPaths, trackedPaths, 'ZIP path set must match git ls-tree HEAD and SHA256SUMS.json exactly');
+/**
+ * 校验中英文 README 中所有相对 Markdown 链接目标存在，且基准链接未滞后于 docs/benchmarks/ 最新报告。
+ */
+export function verifyDocsNoDrift(repoRoot) {
+  const root = path.resolve(repoRoot);
+  const benchDir = path.join(root, 'docs', 'benchmarks');
+  let latestBenchmark = null;
+  if (fs.existsSync(benchDir)) {
+    const candidates = fs.readdirSync(benchDir).filter(f => parseSemverTuple(f) !== null).sort(compareSemverDesc);
+    latestBenchmark = candidates[0] || null;
+  }
+
+  const linkRe = /\[[^\]]*\]\(([^)]+)\)/g;
+  const checkedLinks = [];
+  for (const docRel of ['README.md', 'README.en.md']) {
+    const docPath = path.join(root, docRel);
+    assert.ok(fs.existsSync(docPath), `Missing documentation file: ${docRel}`);
+    const text = fs.readFileSync(docPath, 'utf8');
+    let match;
+    let foundBenchRefs = [];
+    while ((match = linkRe.exec(text)) !== null) {
+      const rawTarget = match[1].trim().replace(/^<|>$/g, '');
+      if (!rawTarget || /^(?:https?:|mailto:|data:|#)/i.test(rawTarget)) continue;
+      const cleanRel = rawTarget.split(/[?#]/)[0];
+      if (!cleanRel) continue;
+      const resolved = path.resolve(path.dirname(docPath), cleanRel);
+      const back = path.relative(root, resolved);
+      assert.ok(!path.isAbsolute(back) && back !== '..' && !back.startsWith(`..${path.sep}`), `Doc link escapes repository in ${docRel}: ${rawTarget}`);
+      assert.ok(fs.existsSync(resolved), `Broken relative link in ${docRel}: ${rawTarget}`);
+      checkedLinks.push(`${docRel} -> ${cleanRel}`);
+      const normRel = path.relative(root, resolved).replace(/\\/g, '/');
+      if (/^docs\/benchmarks\/live-benchmark-v\d+\.\d+\.\d+\.md$/.test(normRel)) {
+        foundBenchRefs.push(path.basename(normRel));
+      }
+    }
+    if (latestBenchmark) {
+      assert.ok(
+        foundBenchRefs.includes(latestBenchmark),
+        `${docRel} must reference latest benchmark docs/benchmarks/${latestBenchmark} (found: ${JSON.stringify(foundBenchRefs)})`,
+      );
+      const stale = foundBenchRefs.filter(b => b !== latestBenchmark);
+      assert.deepEqual(
+        stale,
+        [],
+        `${docRel} references stale benchmark file(s) ${JSON.stringify(stale)} instead of ${latestBenchmark}`,
+      );
+    }
+  }
+  return { ok: true, latestBenchmark, checkedLinksCount: checkedLinks.length };
+}
+
+if (process.argv[1] && pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url) {
+  const opts = parseArgs(process.argv.slice(2));
+  const git = (args, encoding) => execFileSync('git', args, { cwd: opts.repo, encoding: encoding ?? 'buffer', maxBuffer: 64 * 1024 * 1024 });
+
+  const dirty = git(['status', '--porcelain'], 'utf8').trim();
+  assert.equal(dirty, '', `Working tree must be clean before verifying release manifest:\n${dirty}`);
+
+  const docsAudit = verifyDocsNoDrift(opts.repo);
+
+  const commit = git(['rev-parse', 'HEAD'], 'utf8').trim();
+  const blobManifestBuf = git(['cat-file', 'blob', `${commit}:SHA256SUMS.json`]);
+  const manifest = JSON.parse(blobManifestBuf.toString('utf8'));
+  const manifestPaths = Object.keys(manifest.files || {}).sort();
+
+  const lsOut = git(['ls-tree', '-r', '-z', '--name-only', commit]).toString('utf8');
+  const trackedPaths = lsOut.split('\0').filter(p => p && p !== 'SHA256SUMS.json').sort();
+
+  assert.deepEqual(manifestPaths, trackedPaths, 'SHA256SUMS.json path set must match git ls-tree HEAD exactly');
+
   for (const rel of trackedPaths) {
-    assert.equal(sha256(zipMap.get(rel)), manifest.files[rel], `ZIP entry SHA-256 mismatch: ${rel}`);
-    matchedZip++;
+    const expected = manifest.files[rel];
+    const blobHash = sha256(git(['cat-file', 'blob', `${commit}:${rel}`]));
+    assert.equal(blobHash, expected, `Git blob SHA-256 mismatch at ${commit}:${rel}`);
+    const diskHash = sha256(fs.readFileSync(path.join(opts.repo, rel)));
+    assert.equal(diskHash, expected, `Checked-out working file SHA-256 mismatch: ${rel}`);
   }
-}
 
-let remoteMatched = null;
-if (opts.remote) {
-  const remoteOid = git(['rev-parse', '--verify', opts.remote], 'utf8').trim();
-  assert.equal(remoteOid, commit, `Remote ref ${opts.remote} (${remoteOid}) != HEAD (${commit})`);
-  remoteMatched = remoteOid;
-}
+  let matchedZip = 0;
+  if (opts.zip) {
+    const entries = readZipEntries(opts.zip);
+    const firstKey = entries.keys().next().value || '';
+    const prefix = firstKey.includes('/') ? `${firstKey.split('/')[0]}/` : '';
+    const zipMap = new Map();
+    for (const [k, v] of entries) {
+      assert.ok(prefix === '' || k.startsWith(prefix), `Unexpected ZIP root entry ${k}`);
+      zipMap.set(prefix ? k.slice(prefix.length) : k, v);
+    }
+    assert.ok(zipMap.has('SHA256SUMS.json'), 'ZIP missing SHA256SUMS.json');
+    assert.equal(sha256(zipMap.get('SHA256SUMS.json')), sha256(blobManifestBuf), 'ZIP SHA256SUMS.json differs from committed SHA256SUMS.json');
 
-console.log(JSON.stringify({
-  ok: true,
-  commit,
-  entries: manifestPaths.length,
-  matchedBlob: trackedPaths.length,
-  matchedDisk: trackedPaths.length,
-  ...(opts.zip ? { matchedZip } : {}),
-  ...(remoteMatched ? { remote: opts.remote, remoteMatched } : {}),
-}, null, 2));
+    const zipPaths = [...zipMap.keys()].filter(p => p !== 'SHA256SUMS.json').sort();
+    assert.deepEqual(zipPaths, trackedPaths, 'ZIP path set must match git ls-tree HEAD and SHA256SUMS.json exactly');
+    for (const rel of trackedPaths) {
+      assert.equal(sha256(zipMap.get(rel)), manifest.files[rel], `ZIP entry SHA-256 mismatch: ${rel}`);
+      matchedZip++;
+    }
+  }
+
+  let remoteMatched = null;
+  if (opts.remote) {
+    const remoteOid = git(['rev-parse', '--verify', opts.remote], 'utf8').trim();
+    assert.equal(remoteOid, commit, `Remote ref ${opts.remote} (${remoteOid}) != HEAD (${commit})`);
+    remoteMatched = remoteOid;
+  }
+
+  console.log(JSON.stringify({
+    ok: true,
+    commit,
+    entries: manifestPaths.length,
+    matchedBlob: trackedPaths.length,
+    matchedDisk: trackedPaths.length,
+    docsAudit,
+    ...(opts.zip ? { matchedZip } : {}),
+    ...(remoteMatched ? { remote: opts.remote, remoteMatched } : {}),
+  }, null, 2));
+}

@@ -456,8 +456,8 @@ try {
     window.__HOST_B__ = mountSessionPane('pane-B', 'chat-B');
   })()`);
 
-  // Wait for both real Shadow DOM workbenches to mount, then explicitly pin pane A on teamA and pane B on dagTeam
-  await untilDual("Boolean(window.__HOST_A__.shadowRoot?.querySelector('#team-select')) && Boolean(window.__HOST_B__.shadowRoot?.querySelector('#team-select'))");
+  // Wait for both real Shadow DOM workbenches to mount and populate team options before selecting
+  await untilDual(`Boolean(window.__HOST_A__.shadowRoot?.querySelector('#team-select option[value="' + ${JSON.stringify(teamA.id)} + '"]')) && Boolean(window.__HOST_B__.shadowRoot?.querySelector('#team-select option[value="' + ${JSON.stringify(dagTeam.id)} + '"]'))`);
   await evalDual(`(() => {
     const selA = window.__HOST_A__.shadowRoot.querySelector('#team-select');
     selA.value = ${JSON.stringify(teamA.id)};
@@ -667,6 +667,17 @@ try {
 
   const v19TeamId = await evalDual("window.__HOST_A__.shadowRoot.querySelector('#team-select').value");
   const v19Team = engine.getTeam(v19TeamId);
+
+  // Zero-candidate panel render + 0-candidate PR reconcile check (prevents cands.some/candidates.some regression)
+  await untilDual("window.__HOST_A__.shadowRoot.querySelector('[data-v19-panel=\"delivery\"]')?.textContent.includes('尚无冻结候选')");
+  await evalDual(`(() => {
+    const s = window.__HOST_A__.shadowRoot;
+    const r = s.querySelector('[data-v19-pr-repo]'); r.value = 'org/dsh-e2e'; r.dispatchEvent(new Event('input'));
+    const n = s.querySelector('[data-v19-pr-number]'); n.value = '6'; n.dispatchEvent(new Event('input'));
+    s.querySelector('[data-action="pr-reconcile"]').click();
+  })()`);
+  await untilDual("window.__HOST_A__.shadowRoot.querySelector('[data-v19-pr-pills]')?.textContent.includes('1. 本地集成发布：尚未发布')");
+  assert.equal(errors.length, 0, `Unexpected runtime errors in 0-candidate state: ${JSON.stringify(errors)}`);
   const v19Task = await engine.submit({
     requestId: 'dsh-v19-t1-' + randomUUID(),
     teamId: v19Team.id,

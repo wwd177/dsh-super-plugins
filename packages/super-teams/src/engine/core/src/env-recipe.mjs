@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { buildIsolatedTestEnv, killProcessTree } from './process-isolation.mjs';
+import { buildIsolatedTestEnv, isSecretEnvKey, killProcessTree, redactSecretsInText } from './process-isolation.mjs';
 
 const now = () => new Date().toISOString();
 
@@ -124,11 +124,20 @@ export function approveEnvRecipe(store, teamId, {
   if (typeof approvedBy !== 'string' || !approvedBy.trim()) {
     throw new Error('approvedBy identity is required');
   }
+  const rawEnvVars = envVars && typeof envVars === 'object' && !Array.isArray(envVars) ? envVars : {};
+  for (const key of Object.keys(rawEnvVars)) {
+    if (isSecretEnvKey(key)) {
+      throw Object.assign(
+        new Error(`Refusing to store secret environment variable in env recipe: ${key}`),
+        { code: 'SECRET_ENV_FORBIDDEN', key },
+      );
+    }
+  }
   const normalized = {
     repoPath: path.resolve(repoPath),
     selectedCommands: Array.isArray(selectedCommands) ? selectedCommands : [],
     setupCommand: setupCommand ? String(setupCommand) : null,
-    envVars: envVars && typeof envVars === 'object' ? envVars : {},
+    envVars: rawEnvVars,
   };
   const recipeHash = createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
   const record = {
@@ -232,14 +241,14 @@ export class WorktreeEnvManager {
     };
     this.services.set(worktreeId, entry);
     child.stdout?.on('data', chunk => {
-      if (entry.logs.length < 16384) entry.logs += chunk.toString('utf8');
+      if (entry.logs.length < 16384) entry.logs += redactSecretsInText(chunk.toString('utf8'));
     });
     child.stderr?.on('data', chunk => {
-      if (entry.logs.length < 16384) entry.logs += chunk.toString('utf8');
+      if (entry.logs.length < 16384) entry.logs += redactSecretsInText(chunk.toString('utf8'));
     });
     child.on('error', err => {
       entry.exited = true;
-      if (entry.logs.length < 16384) entry.logs += `[spawn error] ${err.message}\n`;
+      if (entry.logs.length < 16384) entry.logs += `[spawn error] ${redactSecretsInText(err.message)}\n`;
     });
     child.on('close', () => {
       entry.exited = true;
@@ -250,7 +259,7 @@ export class WorktreeEnvManager {
     while (Date.now() < deadline) {
       if (entry.exited) {
         await this.cancelWorktree(worktreeId);
-        throw new Error(`Worktree service ${worktreeId} exited prematurely: ${entry.logs.slice(0, 400)}`);
+        throw new Error(`Worktree service ${worktreeId} exited prematurely: ${redactSecretsInText(entry.logs.slice(0, 400))}`);
       }
       try {
         const res = await fetch(targetUrl, { signal: AbortSignal.timeout(1000) });

@@ -19,7 +19,7 @@ import {
 import { CORE_VERSION } from './core/src/core-version.mjs';
 import { DeliveryService } from './core/src/delivery-service.mjs';
 import { BudgetGuard, normalizeBudgetConfig } from './core/src/budget-guard.mjs';
-import { killProcessTree } from './core/src/process-isolation.mjs';
+import { killProcessTree, redactSecretsInText } from './core/src/process-isolation.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
@@ -834,9 +834,10 @@ export class Engine extends EventEmitter {
           ? `\n\nWRITE SCOPE OWNERSHIP\n${isWorktree ? 'This workspace is a detached Git worktree checked out at the team baseCommit with accepted ancestor patches replayed. ' : ''}Strictly restrict all created and modified files within this attempt workspace (.) to your declared relative write scopes: ${JSON.stringify(task.writeScopes)}. Never write outside this attempt workspace via absolute paths or '..'${isWorktree ? ', and never modify or commit out-of-scope files (audited by full two-tree diff against attemptStartCommit)' : ''}; undeclared workspace files fail verification.\nEND WRITE SCOPE OWNERSHIP\n`
           : `\n\nWORKSPACE ISOLATION\n${isWorktree ? 'This workspace is a detached Git worktree checked out at the team baseCommit with accepted ancestor patches replayed. ' : ''}Keep all created and modified files strictly inside this attempt workspace (.) using relative paths. Never modify external absolute paths.\nEND WORKSPACE ISOLATION\n`;
         const goal = task.goal;
-        const priorFailureItems = (task.reworkPriorFailures ?? []).slice(0, 6).map(item => `- [${item.type}] ${item.path}: ${String(item.error ?? 'failed').slice(0, 180)}`);
+        const priorFailureItems = (task.reworkPriorFailures ?? []).slice(0, 6).map(item => `- [${item.type}] ${item.path}: ${redactSecretsInText(String(item.error ?? 'failed').slice(0, 180))}`);
         const priorFailureBlock = priorFailureItems.length ? `\nPrior verification failures to fix:\n${bounded(priorFailureItems.join('\n'), 1200).text}` : '';
-        const reworkSection = task.reworkFeedback ? `\n\nREWORK FEEDBACK FROM REVIEWER (Revision #${task.reworkCount ?? 1})\nAddress every item below carefully in this new attempt workspace:\n${task.reworkFeedback}${priorFailureBlock}\nEND REWORK FEEDBACK\n` : '';
+        const safeReworkFeedback = task.reworkFeedback ? redactSecretsInText(task.reworkFeedback) : '';
+        const reworkSection = safeReworkFeedback ? `\n\nREWORK FEEDBACK FROM REVIEWER (Revision #${task.reworkCount ?? 1})\nAddress every item below carefully in this new attempt workspace:\n${safeReworkFeedback}${priorFailureBlock}\nEND REWORK FEEDBACK\n` : '';
         const requiredSections = [{ id: 'team', text: assignment }, { id: 'write-scopes', text: scopeSection }, ...dependencyContext.sections, { id: 'rework', text: reworkSection }, { id: 'checks', text: acceptance }].filter(section => section.text);
         // The fixed materialization schema permits an exact budget preflight
         // before creating directories. Budget failures must not create a new
@@ -1229,6 +1230,20 @@ export class Engine extends EventEmitter {
     if (opts?.allowPartial !== undefined && typeof opts.allowPartial !== 'boolean') {
       throw new Error('allowPartial must be a boolean');
     }
+    if (opts?.taskIds !== undefined && opts?.taskIds !== null) {
+      if (!Array.isArray(opts.taskIds)) {
+        throw Object.assign(new Error('taskIds must be an array of task IDs when provided'), { code: 'INVALID_TASK_IDS' });
+      }
+      if (opts.taskIds.length === 0) {
+        throw Object.assign(
+          new Error('Explicit taskIds cannot be empty; omit taskIds to select all accepted tasks'),
+          { code: 'EMPTY_TASK_SELECTION' },
+        );
+      }
+      if (opts.taskIds.some(id => typeof id !== 'string' || !id.trim())) {
+        throw Object.assign(new Error('taskIds must contain only non-empty task ID strings'), { code: 'INVALID_TASK_IDS' });
+      }
+    }
     const explicitSelection = Array.isArray(opts?.taskIds) && opts.taskIds.length > 0;
     if (!explicitSelection) {
       const completeness = this._analyzeTeamDeliveryCompleteness(teamId);
@@ -1605,14 +1620,14 @@ export class Engine extends EventEmitter {
     task.usage = result.usage ?? null;
     task.completionStatus = result.status;
     task.executionUnresolved = !['completed', 'failed'].includes(result.status);
-    task.runtimeError = result.error ? errorText(result.error) : null;
+    task.runtimeError = result.error ? redactSecretsInText(errorText(result.error)) : null;
     task.error = task.runtimeError;
     if (task.state === 'abandoned') { /* Preserve business abandonment while recording runtime evidence. */ }
     else if (task.control === 'pause') task.state = task.executionUnresolved ? 'paused-unconfirmed' : 'paused';
     else if (task.control === 'cancel') task.state = task.executionUnresolved ? 'cancelled-unconfirmed' : 'cancelled';
     else if (result.status === 'completed') {
       try { task.verification = await this._verify(task); task.state = task.checks.length ? 'checked' : 'submitted'; }
-      catch (error) { task.verification = error.verification ?? null; task.state = 'failed'; task.error = error.message; }
+      catch (error) { task.verification = error.verification ?? null; task.state = 'failed'; task.error = redactSecretsInText(error.message); }
     } else task.state = result.status === 'failed' ? 'failed' : 'unknown';
     const finishedAt = now();
     task.finishedAt = finishedAt;
@@ -1701,8 +1716,9 @@ export class Engine extends EventEmitter {
   }
   _verificationFailure(task, error) {
     if (this.closed || this.verifying.has(task.id) || this._task(task.id).revision !== task.revision) return;
-    task.state = 'failed'; task.error = error.message;
-    task.verification = error.verification ?? { at: now(), status: 'failed', passed: false, files: [], checks: [], error: error.message };
+    const safeMsg = redactSecretsInText(error.message);
+    task.state = 'failed'; task.error = safeMsg;
+    task.verification = error.verification ?? { at: now(), status: 'failed', passed: false, files: [], checks: [], error: safeMsg };
     this._save(task, 'verification-failed');
   }
   async verify(id) {
@@ -1973,11 +1989,11 @@ export class Engine extends EventEmitter {
     if (task.teamId && this._team(task.teamId).control === 'cancel') throw new Error('Cancelled teams cannot request rework');
     if (task.executionUnresolved || executing.has(task.state)) throw new Error('Cannot rework an unresolved execution');
     if (!['submitted', 'checked', 'failed'].includes(task.state)) throw new Error('Task must be submitted, checked, or failed to request rework');
-    const feedback = options.feedback.trim();
+    const feedback = redactSecretsInText(options.feedback.trim());
     const actor = options.actor?.trim() ?? 'unknown';
-    const failedChecks = (task.verification?.checks ?? []).filter(check => check.passed === false).map(check => ({ type: check.type, path: check.path, error: check.error ?? 'failed' }));
+    const failedChecks = (task.verification?.checks ?? []).filter(check => check.passed === false).map(check => ({ type: check.type, path: check.path, error: redactSecretsInText(check.error ?? 'failed') }));
     if (!failedChecks.length && task.state === 'failed' && task.error) {
-      failedChecks.push({ type: 'failure', path: 'verification', error: String(task.error).slice(0, 500) });
+      failedChecks.push({ type: 'failure', path: 'verification', error: redactSecretsInText(String(task.error).slice(0, 500)) });
     }
     const history = Array.isArray(task.reworkHistory) ? [...task.reworkHistory] : [];
     history.push({ at: now(), actor, priorAttemptId: task.attemptId ?? null, priorState: task.state, priorRevision: task.revision, feedback });

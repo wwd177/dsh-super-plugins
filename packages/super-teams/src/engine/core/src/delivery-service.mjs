@@ -178,8 +178,20 @@ export class DeliveryService {
     const allTasks = this.store.teamTasks(team.id);
     const acceptedPool = allTasks.filter(t => t.state === 'accepted');
     let selectedTasks;
-    if (Array.isArray(taskIds) && taskIds.length > 0) {
-      const uniqueIds = [...new Set(taskIds.map(String))];
+    if (taskIds !== null && taskIds !== undefined) {
+      if (!Array.isArray(taskIds)) {
+        throw Object.assign(new Error('taskIds must be an array of task IDs when provided'), { code: 'INVALID_TASK_IDS' });
+      }
+      if (taskIds.length === 0) {
+        throw Object.assign(
+          new Error('Explicit taskIds cannot be empty; omit taskIds to select all accepted tasks'),
+          { code: 'EMPTY_TASK_SELECTION' },
+        );
+      }
+      if (taskIds.some(id => typeof id !== 'string' || !id.trim())) {
+        throw Object.assign(new Error('taskIds must contain only non-empty task ID strings'), { code: 'INVALID_TASK_IDS' });
+      }
+      const uniqueIds = [...new Set(taskIds.map(id => id.trim()))];
       const found = [];
       for (const id of uniqueIds) {
         const task = allTasks.find(t => t.id === id);

@@ -57,6 +57,9 @@ jobs:
       - name: Run full test suites
         run: npm test
 
+      - name: Clean package isolation smoke (no monorepo root node_modules)
+        run: node ./scripts/verify-clean-package.mjs --repo .
+
       - name: Verify release manifest parity & install/uninstall smoke when DSH CLI is present
         shell: bash
         run: |
