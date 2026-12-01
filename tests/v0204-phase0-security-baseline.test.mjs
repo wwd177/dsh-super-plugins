@@ -12,6 +12,7 @@ import { verifyArtifacts } from '../packages/super-teams/src/engine/verification
 import {
   buildIsolatedTestEnv,
   collectHostSecretValues,
+  isSecretEnvEntry,
   isSecretEnvKey,
   probeHostIsolationPosture,
   redactSecretsInBuffer,
@@ -19,6 +20,7 @@ import {
 } from '../packages/super-teams/src/engine/core/src/process-isolation.mjs';
 import { approveEnvRecipe } from '../packages/super-teams/src/engine/core/src/env-recipe.mjs';
 import { ZERO_OID } from '../packages/super-teams/src/engine/core/src/git-worktree.mjs';
+import { ensureSafeExtractParent, verifyDocsNoDrift } from '../scripts/verify-release-manifest.mjs';
 
 function makeTempDir(prefix) {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -338,4 +340,176 @@ test('v0.20.4 DSH Phase 0: createCandidate explicit empty selection throws & sub
   );
   assert.equal(execFileSync('git', ['rev-parse', 'refs/heads/superagent/drift-advance'], { cwd: repoDir, encoding: 'utf8' }).trim(), sideCommit);
   assert.equal(engine.store.teamPublishIntents(team.id).at(-1).status, 'failed');
+});
+
+test('v0.20.4 DSH Phase 0 hotfix: NUL/UTF-16LE buffer safety, 7-char password, proxy credentials, truncation bleed, sparse taskIds & path guards', async t => {
+  const tmp = makeTempDir('dsh-v0204-hotfix-');
+  const saved = {};
+  const hotfixSecrets = {
+    DEEPSEEK_API_KEY: 'sk-phase0-dsh-nul-canary-secret-1234',
+    PGPASSWORD: 'p4ssw7d',
+    HTTPS_PROXY: 'https://bob:ProxyPass77@proxy.example.invalid:8080',
+  };
+  for (const [k, v] of Object.entries(hotfixSecrets)) {
+    saved[k] = process.env[k];
+    process.env[k] = v;
+  }
+  t.after(() => {
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+    safeRm(tmp);
+  });
+
+  // 1. Proxy URL credential detection & short password redaction
+  assert.equal(isSecretEnvEntry('HTTPS_PROXY', hotfixSecrets.HTTPS_PROXY), true);
+  assert.equal(isSecretEnvEntry('HTTPS_PROXY', 'https://proxy.example.invalid:8080'), false);
+  assert.throws(
+    () => buildIsolatedTestEnv(path.join(tmp, 'iso-proxy'), { extraEnv: { HTTPS_PROXY: 'https://alice:ProxyPass99@proxy.invalid:8080' } }),
+    err => err.code === 'SECRET_ENV_FORBIDDEN',
+  );
+  const redProxy = redactSecretsInText('ProxyPass77 p4ssw7d');
+  assert.equal(redProxy.includes('ProxyPass77'), false);
+  assert.equal(redProxy.includes('p4ssw7d'), false);
+
+  const perfStart = Date.now();
+  const perfOut = redactSecretsInText(`${'x'.repeat(1024 * 1024)} https://u:p4ssw7d@proxy.invalid foo=bar`);
+  assert.ok(Date.now() - perfStart < 2000, '1 MiB redaction must stay linear (no ReDoS)');
+  assert.equal(perfOut.includes('p4ssw7d'), false);
+
+  // 2. NUL + UTF-16LE buffer safety in verifyArtifacts
+  const maliciousCwd = path.join(tmp, 'nul-cwd');
+  const evidenceDir = path.join(tmp, 'nul-ev');
+  fs.mkdirSync(maliciousCwd, { recursive: true });
+  fs.mkdirSync(evidenceDir, { recursive: true });
+  fs.writeFileSync(path.join(maliciousCwd, 'app.mjs'), 'export const ok = true;\n', 'utf8');
+  const ctxStore = new ContextStore(path.join(tmp, 'nul-ctx'));
+  const nulScript = [
+    `process.stdout.write(Buffer.concat([Buffer.from("\\x00BIN\\x00"), Buffer.from(${JSON.stringify(hotfixSecrets.DEEPSEEK_API_KEY)}, "utf8"), Buffer.from("\\x00p4ssw7d\\x00"), Buffer.from("ProxyPass77", "utf16le"), Buffer.from("\\x00")]));`,
+    `process.stderr.write(Buffer.concat([Buffer.from("\\x00"), Buffer.from(${JSON.stringify(hotfixSecrets.DEEPSEEK_API_KEY)}, "utf16le"), Buffer.from("\\x00")]));`,
+    'process.exit(3);',
+  ].join('\n');
+  const regSrc = ctxStore.addSource({ label: 'dsh-nul-canary', text: nulScript });
+  let errCaught = null;
+  try {
+    await verifyArtifacts({
+      task: {
+        id: 'dsh-task-nul',
+        cwd: maliciousCwd,
+        checks: [{ type: 'node_test', path: 'app.mjs', sourceId: regSrc.id, sha256: regSrc.sha256 }],
+      },
+      sourceStore: ctxStore,
+      evidenceDir,
+    });
+  } catch (err) {
+    errCaught = err;
+  }
+  assert.ok(errCaught, 'DSH NUL test must fail');
+  const ev = errCaught.verification.checks[0].evidence;
+  const stdoutBuf = fs.readFileSync(ev.output.stdout.file);
+  const stderrBuf = fs.readFileSync(ev.output.stderr.file);
+  for (const literal of [hotfixSecrets.DEEPSEEK_API_KEY, 'p4ssw7d', 'ProxyPass77']) {
+    for (const enc of ['utf8', 'utf16le']) {
+      assert.equal(stdoutBuf.indexOf(Buffer.from(literal, enc)), -1);
+      assert.equal(stderrBuf.indexOf(Buffer.from(literal, enc)), -1);
+    }
+    assert.equal(ev.output.stdout.preview.includes(literal), false);
+    assert.equal(ev.output.stderr.preview.includes(literal), false);
+  }
+  const splitPat = Buffer.from('sk-abcdefghijklmnopqrstuvwxyz1234', 'utf16le');
+  assert.equal(redactSecretsInBuffer(splitPat).includes('abcdefghijklmnopqrstuvwxyz'), false);
+
+  // 3. Engine: approveEnvRecipe rejects proxy credentials, truncation boundary clean, sparse Array(1) & unknown taskIds rejected
+  const dataDir = path.join(tmp, 'engine-data');
+  const seenPrompts = [];
+  const engine = new Engine({
+    dataDir,
+    contextStore: new ContextStore(path.join(dataDir, 'context')),
+    adapter: createScriptedAdapter(async task => {
+      seenPrompts.push(task.prompt);
+      fs.writeFileSync(path.join(task.cwd, 'm.mjs'), 'export const v = 1;\n', 'utf8');
+      return { status: 'completed', text: 'ok', usage: { totalTokens: 1 } };
+    }),
+  });
+  await engine.initialize();
+  t.after(() => engine.close().catch(() => {}));
+
+  const team = engine.createTeam({
+    requestId: randomUUID(),
+    name: 'DSH Hotfix Team',
+    goal: 'Verify hotfix boundaries',
+    members: [{ name: 'd1', role: 'Dev', responsibility: 'Code' }],
+  });
+  assert.throws(
+    () => approveEnvRecipe(engine.store, team.id, {
+      repoPath: tmp,
+      envVars: { HTTPS_PROXY: 'https://alice:RecipeProxySecret12@proxy.invalid:8080' },
+    }),
+    err => err.code === 'SECRET_ENV_FORBIDDEN',
+  );
+
+  const failSrc = engine.contextForTeam(team.id).addSource({ label: 'plain-fail', text: 'process.exit(1);' });
+  const t1 = await engine.submit({
+    requestId: randomUUID(),
+    teamId: team.id,
+    memberId: team.members[0].id,
+    title: 'Truncation Boundary',
+    goal: 'Write m.mjs',
+    writeScopes: ['m.mjs'],
+    checks: [{ type: 'node_test', path: 'm.mjs', sourceId: failSrc.id, sha256: failSrc.sha256 }],
+  });
+  await engine.teamControl(team.id, 'resume');
+  await waitUntil(() => engine.get(t1.id).state === 'failed', 10000, 'task failed');
+  await engine.teamControl(team.id, 'pause');
+  const failed = engine.get(t1.id);
+  const boundarySecret = 'sk-unregistered-cross-slice-secret-0123456789';
+  engine.rework(failed.id, { expectedRevision: failed.revision, feedback: 'Retry cleanly' });
+  const queued = engine.store.get(failed.id);
+  queued.reworkPriorFailures = [{ type: 'node_test', path: 'm.mjs', error: `${'A'.repeat(162)} ${boundarySecret} tail` }];
+  queued.state = 'queued';
+  queued.control = 'run';
+  delete queued.teamPauseOrigin;
+  engine.store.save(queued);
+  await engine.teamControl(team.id, 'resume');
+  await waitUntil(() => seenPrompts.length >= 2, 10000, 'second attempt dispatched');
+  assert.equal(seenPrompts[1].includes('sk-unregistered'), false);
+  assert.match(seenPrompts[1], /\[REDACTED_SECRET\]/);
+
+  const sparseIds = new Array(1);
+  await assert.rejects(
+    () => engine.createCandidate(team.id, { taskIds: sparseIds }),
+    err => err.code === 'INVALID_TASK_IDS',
+  );
+  await assert.rejects(
+    () => engine.createCandidate(team.id, { taskIds: ['nonexistent-task-id'] }),
+    /No accepted|Task not found|Git-worktree/i,
+  );
+
+  // 4. verifyDocsNoDrift & ensureSafeExtractParent path guards
+  const repoRoot = path.resolve(import.meta.dirname, '..');
+  const docsRes = verifyDocsNoDrift(repoRoot);
+  assert.equal(docsRes.ok, true);
+
+  const mockRepo = path.join(tmp, 'mock-docs-repo');
+  const outsideFile = path.join(tmp, 'outside-bench.md');
+  fs.mkdirSync(path.join(mockRepo, 'docs', 'benchmarks'), { recursive: true });
+  fs.writeFileSync(outsideFile, '# Outside\n', 'utf8');
+  fs.writeFileSync(path.join(mockRepo, 'docs', 'benchmarks', 'live-benchmark-v0.20.1.md'), '# OK\n', 'utf8');
+  fs.writeFileSync(path.join(mockRepo, 'README.md'), '[Escaped](../outside-bench.md)\n', 'utf8');
+  fs.writeFileSync(path.join(mockRepo, 'README.en.md'), '[OK](docs/benchmarks/live-benchmark-v0.20.1.md)\n', 'utf8');
+  assert.throws(() => verifyDocsNoDrift(mockRepo), /escapes repository/i);
+
+  // Ancestor junction extraction guard (works without admin privilege on Windows via 'junction')
+  const extractRoot = path.join(tmp, 'extract-root');
+  const outsideTarget = path.join(tmp, 'outside-target');
+  fs.mkdirSync(extractRoot, { recursive: true });
+  fs.mkdirSync(outsideTarget, { recursive: true });
+  if (process.platform === 'win32') {
+    fs.symlinkSync(outsideTarget, path.join(extractRoot, 'junc'), 'junction');
+    assert.throws(
+      () => ensureSafeExtractParent(extractRoot, path.join(extractRoot, 'junc', 'sub', 'payload.txt')),
+      /link|junction|escapes/i,
+    );
+  }
 });

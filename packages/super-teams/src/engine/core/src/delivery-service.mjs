@@ -188,8 +188,10 @@ export class DeliveryService {
           { code: 'EMPTY_TASK_SELECTION' },
         );
       }
-      if (taskIds.some(id => typeof id !== 'string' || !id.trim())) {
-        throw Object.assign(new Error('taskIds must contain only non-empty task ID strings'), { code: 'INVALID_TASK_IDS' });
+      for (let i = 0; i < taskIds.length; i++) {
+        if (!Object.prototype.hasOwnProperty.call(taskIds, i) || typeof taskIds[i] !== 'string' || !taskIds[i].trim()) {
+          throw Object.assign(new Error('taskIds must contain only non-empty task ID strings'), { code: 'INVALID_TASK_IDS' });
+        }
       }
       const uniqueIds = [...new Set(taskIds.map(id => id.trim()))];
       const found = [];

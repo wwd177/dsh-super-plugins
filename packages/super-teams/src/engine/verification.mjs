@@ -361,6 +361,9 @@ async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, t
   const testTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-v-'));
   let iso = null;
   let bytes = 0, reason = null, code = null, signal = null;
+  const chunks = { stdout: [], stderr: [] };
+  const rawBuffers = {};
+  let output = null;
   try {
     iso = buildSanitizedTestEnv(testTmpDir, { extraEnv });
     const env = iso.env;
@@ -384,7 +387,7 @@ async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, t
       for (const stream of ['stdout', 'stderr']) child[stream].on('data', chunk => {
         const remaining = Math.max(0, outputLimit - bytes);
         const kept = chunk.subarray(0, remaining);
-        if (kept.length) fs.writeSync(descriptors[stream], kept);
+        if (kept.length) chunks[stream].push(Buffer.from(kept));
         bytes += kept.length;
         if (chunk.length > remaining) stop(`${label} output limit exceeded`);
       });
@@ -398,19 +401,22 @@ async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, t
         resolve();
       });
     });
+
+    output = Object.fromEntries(['stdout', 'stderr'].map(stream => {
+      const merged = chunks[stream].length ? Buffer.concat(chunks[stream]) : Buffer.alloc(0);
+      const data = redactSecretsInBuffer(merged);
+      if (data.length) fs.writeSync(descriptors[stream], data);
+      fs.closeSync(descriptors[stream]);
+      delete descriptors[stream];
+      rawBuffers[stream] = data;
+      const previewRaw = data.subarray(0, 4096).toString('utf8').replace(/\0/g, '');
+      return [stream, { file: files[stream], bytes: data.length, sha256: hash(data), preview: redactSecretsInText(previewRaw), truncated: data.length > 4096 }];
+    }));
   } finally {
     Object.values(descriptors || {}).forEach(fd => { try { fs.closeSync(fd); } catch {} });
     try { iso?.cleanup?.(); } catch {}
     removeOwnedTempDir(testTmpDir);
   }
-  const rawBuffers = {};
-  const output = Object.fromEntries(Object.entries(files).map(([stream, file]) => {
-    const rawData = fs.readFileSync(file);
-    const data = redactSecretsInBuffer(rawData);
-    if (data !== rawData) fs.writeFileSync(file, data);
-    rawBuffers[stream] = data;
-    return [stream, { file, bytes: data.length, sha256: hash(data), preview: redactSecretsInText(data.subarray(0, 4096).toString('utf8')), truncated: data.length > 4096 }];
-  }));
   return { code, signal, reason: reason ? redactSecretsInText(reason) : null, output, rawBuffers };
 }
 

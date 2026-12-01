@@ -834,7 +834,7 @@ export class Engine extends EventEmitter {
           ? `\n\nWRITE SCOPE OWNERSHIP\n${isWorktree ? 'This workspace is a detached Git worktree checked out at the team baseCommit with accepted ancestor patches replayed. ' : ''}Strictly restrict all created and modified files within this attempt workspace (.) to your declared relative write scopes: ${JSON.stringify(task.writeScopes)}. Never write outside this attempt workspace via absolute paths or '..'${isWorktree ? ', and never modify or commit out-of-scope files (audited by full two-tree diff against attemptStartCommit)' : ''}; undeclared workspace files fail verification.\nEND WRITE SCOPE OWNERSHIP\n`
           : `\n\nWORKSPACE ISOLATION\n${isWorktree ? 'This workspace is a detached Git worktree checked out at the team baseCommit with accepted ancestor patches replayed. ' : ''}Keep all created and modified files strictly inside this attempt workspace (.) using relative paths. Never modify external absolute paths.\nEND WORKSPACE ISOLATION\n`;
         const goal = task.goal;
-        const priorFailureItems = (task.reworkPriorFailures ?? []).slice(0, 6).map(item => `- [${item.type}] ${item.path}: ${redactSecretsInText(String(item.error ?? 'failed').slice(0, 180))}`);
+        const priorFailureItems = (task.reworkPriorFailures ?? []).slice(0, 6).map(item => `- [${item.type}] ${item.path}: ${redactSecretsInText(String(item.error ?? 'failed')).slice(0, 180)}`);
         const priorFailureBlock = priorFailureItems.length ? `\nPrior verification failures to fix:\n${bounded(priorFailureItems.join('\n'), 1200).text}` : '';
         const safeReworkFeedback = task.reworkFeedback ? redactSecretsInText(task.reworkFeedback) : '';
         const reworkSection = safeReworkFeedback ? `\n\nREWORK FEEDBACK FROM REVIEWER (Revision #${task.reworkCount ?? 1})\nAddress every item below carefully in this new attempt workspace:\n${safeReworkFeedback}${priorFailureBlock}\nEND REWORK FEEDBACK\n` : '';
@@ -1240,8 +1240,10 @@ export class Engine extends EventEmitter {
           { code: 'EMPTY_TASK_SELECTION' },
         );
       }
-      if (opts.taskIds.some(id => typeof id !== 'string' || !id.trim())) {
-        throw Object.assign(new Error('taskIds must contain only non-empty task ID strings'), { code: 'INVALID_TASK_IDS' });
+      for (let i = 0; i < opts.taskIds.length; i++) {
+        if (!Object.prototype.hasOwnProperty.call(opts.taskIds, i) || typeof opts.taskIds[i] !== 'string' || !opts.taskIds[i].trim()) {
+          throw Object.assign(new Error('taskIds must contain only non-empty task ID strings'), { code: 'INVALID_TASK_IDS' });
+        }
       }
     }
     const explicitSelection = Array.isArray(opts?.taskIds) && opts.taskIds.length > 0;
@@ -1993,7 +1995,7 @@ export class Engine extends EventEmitter {
     const actor = options.actor?.trim() ?? 'unknown';
     const failedChecks = (task.verification?.checks ?? []).filter(check => check.passed === false).map(check => ({ type: check.type, path: check.path, error: redactSecretsInText(check.error ?? 'failed') }));
     if (!failedChecks.length && task.state === 'failed' && task.error) {
-      failedChecks.push({ type: 'failure', path: 'verification', error: redactSecretsInText(String(task.error).slice(0, 500)) });
+      failedChecks.push({ type: 'failure', path: 'verification', error: redactSecretsInText(String(task.error)).slice(0, 500) });
     }
     const history = Array.isArray(task.reworkHistory) ? [...task.reworkHistory] : [];
     history.push({ at: now(), actor, priorAttemptId: task.attemptId ?? null, priorState: task.state, priorRevision: task.revision, feedback });

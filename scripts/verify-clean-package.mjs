@@ -5,7 +5,7 @@ import path from 'node:path';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { readZipEntries, sha256, verifyDocsNoDrift } from './verify-release-manifest.mjs';
+import { ensureSafeExtractParent, readZipEntries, sha256, verifyDocsNoDrift } from './verify-release-manifest.mjs';
 
 function parseArgs(argv) {
   const opts = { repo: path.resolve(import.meta.dirname, '..'), zip: '', skipTests: false };
@@ -64,6 +64,7 @@ export async function verifyCleanPackage({ repo, zip = '', skipTests = false } =
   const workDir = path.join(tmpRoot, 'pkg');
   try {
     fs.mkdirSync(workDir, { recursive: true });
+    const realWorkDir = fs.realpathSync(workDir);
     let sourceMode = 'repo-copy';
     if (zip) {
       sourceMode = 'zip';
@@ -77,20 +78,16 @@ export async function verifyCleanPackage({ repo, zip = '', skipTests = false } =
         if (!rel || path.isAbsolute(rel) || rel.split('/').includes('..')) {
           throw new Error(`Unsafe ZIP entry path: ${k}`);
         }
-        const dest = path.resolve(workDir, rel);
-        const back = path.relative(workDir, dest);
-        if (path.isAbsolute(back) || back === '..' || back.startsWith(`..${path.sep}`)) {
-          throw new Error(`ZIP entry escapes clean directory: ${k}`);
-        }
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.writeFileSync(dest, buf);
+        const dest = path.resolve(realWorkDir, rel);
+        ensureSafeExtractParent(realWorkDir, dest);
+        fs.writeFileSync(dest, buf, { flag: 'wx' });
       }
     } else {
       const srcRoot = path.resolve(repo);
       for (const f of collectCleanFiles(srcRoot)) {
-        const dest = path.join(workDir, f.rel);
-        fs.mkdirSync(path.dirname(dest), { recursive: true });
-        fs.copyFileSync(f.full, dest);
+        const dest = path.resolve(realWorkDir, f.rel);
+        ensureSafeExtractParent(realWorkDir, dest);
+        fs.writeFileSync(dest, fs.readFileSync(f.full), { flag: 'wx' });
       }
     }
 

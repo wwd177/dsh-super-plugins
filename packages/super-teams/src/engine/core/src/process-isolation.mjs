@@ -17,6 +17,22 @@ export const SECRET_ENV_PREFIXES = Object.freeze([
 
 export const SECRET_ENV_KEY_PATTERN = /(?:^|_)(?:API_?KEY|ACCESS_?KEY|SECRET_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|AUTH_?TOKEN|BEARER)(?:$|_)/i;
 
+export const URL_CREDENTIAL_PATTERN = /\b([a-z][a-z0-9+.-]{1,24}:\/\/[^/\s:@"'`]{0,128}:)([^/\s@"'`]{1,256})(@)/gi;
+
+const LOW_ENTROPY_NON_SECRETS = new Set([
+  'true', 'false', 'null', 'none', 'undefined', 'default',
+  'localhost', 'enabled', 'disabled', 'production', 'development',
+]);
+
+/**
+ * 判定环境变量值中是否内嵌 URL 凭据（如 `https://user:pass@proxy.internal:8080`）。
+ */
+export function hasEmbeddedUrlCredentials(value) {
+  if (typeof value !== 'string' || !value.includes('://') || !value.includes('@')) return false;
+  URL_CREDENTIAL_PATTERN.lastIndex = 0;
+  return URL_CREDENTIAL_PATTERN.test(value);
+}
+
 /**
  * 判定环境变量名是否属于敏感凭据或密钥键名。
  * 对 CODEX_ / DSH_ 前缀仅拦截明确包含凭据词段的键，避免误杀非敏感配置路径变量。
@@ -32,83 +48,202 @@ export function isSecretEnvKey(key) {
 }
 
 /**
- * 采集宿主环境中所有命中敏感键名且长度不小于 8 的真实凭据值（按长度降序去重），用于测试与重工上下文精准脱敏。
+ * 综合判断单个环境变量条目 `(key, value)` 是否携带敏感凭据（含 `HTTPS_PROXY` 等键名正常但值内嵌 URL 口令的情况）。
+ */
+export function isSecretEnvEntry(key, value) {
+  if (isSecretEnvKey(key)) return true;
+  if (typeof value === 'string' && hasEmbeddedUrlCredentials(value)) return true;
+  return false;
+}
+
+/**
+ * 采集宿主环境中所有敏感环境变量凭据原值及 URL 内嵌口令（长度不小于 6 且排除常见低熵非密文关键字，按长度降序去重）。
  */
 export function collectHostSecretValues(sourceEnv = process.env) {
   if (!sourceEnv || typeof sourceEnv !== 'object') return [];
   const collected = new Set();
+  const addSecret = val => {
+    if (typeof val !== 'string') return;
+    const trimmed = val.trim();
+    if (trimmed.length >= 6 && !LOW_ENTROPY_NON_SECRETS.has(trimmed.toLowerCase())) {
+      collected.add(trimmed);
+    }
+    if (val !== trimmed && val.length >= 6 && !LOW_ENTROPY_NON_SECRETS.has(val.toLowerCase())) {
+      collected.add(val);
+    }
+  };
   for (const [key, rawVal] of Object.entries(sourceEnv)) {
-    if (!isSecretEnvKey(key) || typeof rawVal !== 'string') continue;
-    const trimmed = rawVal.trim();
-    if (trimmed.length >= 8) collected.add(trimmed);
-    if (rawVal.length >= 8 && rawVal !== trimmed) collected.add(rawVal);
+    if (typeof rawVal !== 'string') continue;
+    if (isSecretEnvKey(key)) {
+      addSecret(rawVal);
+    }
+    if (rawVal.includes('://') && rawVal.includes('@')) {
+      const urlRe = new RegExp(URL_CREDENTIAL_PATTERN.source, 'gi');
+      let match;
+      while ((match = urlRe.exec(rawVal)) !== null) {
+        const userPrefix = match[1];
+        const pass = match[2];
+        addSecret(pass);
+        try {
+          const decoded = decodeURIComponent(pass);
+          if (decoded !== pass) addSecret(decoded);
+        } catch {}
+        const protoIdx = userPrefix.indexOf('://');
+        if (protoIdx >= 0) {
+          addSecret(`${userPrefix.slice(protoIdx + 3)}${pass}`);
+        }
+      }
+    }
   }
   return [...collected].sort((a, b) => b.length - a.length);
 }
 
 const REDACTED_MARKER = '[REDACTED_SECRET]';
 
+const PRIVATE_KEY_PATTERN = /-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----/g;
+
 const GENERIC_SECRET_PATTERNS = Object.freeze([
-  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   /\bsk-[A-Za-z0-9_-]{16,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9]{20,}\b/g,
   /\bgithub_pat_[A-Za-z0-9_]{20,}\b/g,
   /\bAKIA[0-9A-Z]{16}\b/g,
 ]);
 
+function expandSecretVariants(secretValues, sourceEnv) {
+  const baseValues = Array.isArray(secretValues) ? secretValues : collectHostSecretValues(sourceEnv);
+  const variants = new Set();
+  for (const raw of baseValues) {
+    if (typeof raw !== 'string' || raw.length < 6) continue;
+    variants.add(raw);
+    try {
+      const uriEncoded = encodeURIComponent(raw);
+      if (uriEncoded.length >= 6) variants.add(uriEncoded);
+    } catch {}
+    try {
+      const jsonEscaped = JSON.stringify(raw).slice(1, -1);
+      if (jsonEscaped.length >= 6) variants.add(jsonEscaped);
+    } catch {}
+  }
+  return [...variants].sort((a, b) => b.length - a.length);
+}
+
+function replaceBufferSequence(haystack, needleBuf, replBuf) {
+  if (!haystack.length || !needleBuf.length || haystack.length < needleBuf.length) return haystack;
+  let idx = haystack.indexOf(needleBuf);
+  if (idx < 0) return haystack;
+  const parts = [];
+  let pos = 0;
+  while (idx >= 0) {
+    if (idx > pos) parts.push(haystack.subarray(pos, idx));
+    parts.push(replBuf);
+    pos = idx + needleBuf.length;
+    idx = haystack.indexOf(needleBuf, pos);
+  }
+  if (pos < haystack.length) parts.push(haystack.subarray(pos));
+  return Buffer.concat(parts);
+}
+
 /**
- * 对文本执行双层凭据脱敏（精确匹配宿主敏感环境变量原值及其常见编码形式 + 常见密钥前缀与键值模式）。
+ * 对文本执行双层凭据脱敏（精确匹配宿主敏感环境变量原值及其常见编码形式 + 常见密钥前缀、URL 内嵌口令与键值模式）。
  */
 export function redactSecretsInText(input, { secretValues = null, sourceEnv = process.env } = {}) {
   if (input === null || input === undefined) return '';
   let text = typeof input === 'string' ? input : String(input);
   if (!text) return text;
 
-  const baseValues = Array.isArray(secretValues) ? secretValues : collectHostSecretValues(sourceEnv);
-  const variants = new Set();
-  for (const raw of baseValues) {
-    if (typeof raw !== 'string' || raw.length < 8) continue;
-    variants.add(raw);
-    try {
-      const uriEncoded = encodeURIComponent(raw);
-      if (uriEncoded.length >= 8) variants.add(uriEncoded);
-    } catch {}
-    try {
-      const jsonEscaped = JSON.stringify(raw).slice(1, -1);
-      if (jsonEscaped.length >= 8) variants.add(jsonEscaped);
-    } catch {}
-  }
-
-  for (const needle of [...variants].sort((a, b) => b.length - a.length)) {
+  const sortedVariants = expandSecretVariants(secretValues, sourceEnv);
+  for (const needle of sortedVariants) {
     if (text.includes(needle)) {
       text = text.split(needle).join(REDACTED_MARKER);
     }
   }
 
+  if (text.includes('PRIVATE KEY-----')) {
+    text = text.replace(PRIVATE_KEY_PATTERN, REDACTED_MARKER);
+  }
   for (const pattern of GENERIC_SECRET_PATTERNS) {
     text = text.replace(pattern, REDACTED_MARKER);
   }
+  if (text.includes('://') && text.includes('@')) {
+    text = text.replace(new RegExp(URL_CREDENTIAL_PATTERN.source, 'gi'), `$1${REDACTED_MARKER}$3`);
+  }
   text = text.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/-]{16,}=*/gi, `$1 ${REDACTED_MARKER}`);
-  text = text.replace(
-    /(\b[A-Za-z0-9_]*(?:API_?KEY|API_?TOKEN|ACCESS_?KEY|SECRET_?KEY|PRIVATE_?KEY|AUTH_?TOKEN|PASSWORD|PASSWD|CREDENTIAL|SECRET|DEEPSEEK_[A-Za-z0-9_]*|OPENAI_[A-Za-z0-9_]*|ANTHROPIC_[A-Za-z0-9_]*|GITHUB_TOKEN|GH_TOKEN|NPM_TOKEN)\b["']?\s*[:=]\s*)(?:(["'])([^"'\r\n]{6,})\2|([^\s,;'"\r\n}]{6,}))/gi,
-    (match, prefix, quote, quotedVal, bareVal) => {
-      const rawVal = quotedVal ?? bareVal ?? '';
-      if (rawVal === REDACTED_MARKER) return match;
-      return `${prefix}${quote ? `${quote}${REDACTED_MARKER}${quote}` : REDACTED_MARKER}`;
-    },
-  );
+  if (text.includes('=') || text.includes(':')) {
+    text = text.replace(
+      /\b([A-Za-z0-9_]{2,80})(["']?\s*[:=]\s*)(?:(["'])([^"'\r\n]{6,})\3|([^\s,;'"\r\n}]{6,}))/g,
+      (match, keyName, sep, quote, quotedVal, bareVal) => {
+        if (!isSecretEnvKey(keyName)) return match;
+        const rawVal = quotedVal ?? bareVal ?? '';
+        if (rawVal === REDACTED_MARKER) return match;
+        return `${keyName}${sep}${quote ? `${quote}${REDACTED_MARKER}${quote}` : REDACTED_MARKER}`;
+      },
+    );
+  }
   return text;
 }
 
 /**
- * 对文本流 Buffer 进行脱敏；若无敏感匹配或为空直接返回原 Buffer，避免无意义改写。
+ * 对字节 Buffer 执行零 NUL 绕过脱敏：即使输出夹杂 NUL (`0x00`) 或 UTF-16LE 编码凭据，也绝不放行明文。
  */
 export function redactSecretsInBuffer(buf, opts = {}) {
   const raw = Buffer.isBuffer(buf) ? buf : Buffer.from(buf ?? '');
-  if (!raw.length || raw.includes(0)) return raw;
-  const text = raw.toString('utf8');
-  const redacted = redactSecretsInText(text, opts);
-  return redacted === text ? raw : Buffer.from(redacted, 'utf8');
+  if (!raw.length) return raw;
+  if (!raw.includes(0)) {
+    const text = raw.toString('utf8');
+    const redacted = redactSecretsInText(text, opts);
+    return redacted === text ? raw : Buffer.from(redacted, 'utf8');
+  }
+
+  const secretValues = opts?.secretValues ?? null;
+  const sourceEnv = opts?.sourceEnv ?? process.env;
+  const sortedVariants = expandSecretVariants(secretValues, sourceEnv);
+  const replBuf = Buffer.from(REDACTED_MARKER, 'utf8');
+  let work = raw;
+  let mutated = false;
+  for (const needle of sortedVariants) {
+    for (const enc of ['utf8', 'utf16le']) {
+      const needleBuf = Buffer.from(needle, enc);
+      const next = replaceBufferSequence(work, needleBuf, replBuf);
+      if (next !== work) {
+        work = next;
+        mutated = true;
+      }
+    }
+  }
+
+  // 对按 0x00 切分的各个非空 UTF-8 片段再执行通用模式与正则脱敏
+  const segParts = [];
+  let start = 0;
+  let segMutated = false;
+  for (let i = 0; i <= work.length; i++) {
+    if (i === work.length || work[i] === 0) {
+      if (i > start) {
+        const seg = work.subarray(start, i);
+        const segText = seg.toString('utf8');
+        const segRed = redactSecretsInText(segText, opts);
+        if (segRed !== segText) {
+          segParts.push(Buffer.from(segRed, 'utf8'));
+          segMutated = true;
+        } else {
+          segParts.push(seg);
+        }
+      }
+      if (i < work.length) segParts.push(work.subarray(i, i + 1));
+      start = i + 1;
+    }
+  }
+  const segRedacted = segMutated ? Buffer.concat(segParts) : work;
+
+  // 防拆字节兜底：检测剔除全部 NUL 字节后是否仍隐藏被 0x00 拆散的凭据模式（如 UTF-16LE `sk-...` 或 `DEEPSEEK_API_KEY=...`）
+  const strippedBuf = Buffer.from(segRedacted.filter(b => b !== 0));
+  if (strippedBuf.length) {
+    const strippedText = strippedBuf.toString('utf8');
+    const safeStripped = redactSecretsInText(strippedText, opts);
+    if (safeStripped !== strippedText) {
+      return Buffer.from(safeStripped, 'utf8');
+    }
+  }
+  return (mutated || segMutated) ? segRedacted : raw;
 }
 
 /**
@@ -239,7 +374,7 @@ export function buildIsolatedTestEnv(testTmpDir, {
       if (val === undefined) continue;
       const upper = key.toUpperCase();
       if (!allowedUpper.has(upper)) continue;
-      if (isSecretEnvKey(key)) continue;
+      if (isSecretEnvEntry(key, val)) continue;
       if (process.platform === 'win32' ? upper === 'PATH' : key === 'PATH') {
         if (!inheritedPath && val) inheritedPath = String(val);
         continue;
@@ -285,7 +420,7 @@ export function buildIsolatedTestEnv(testTmpDir, {
     }
 
     for (const [key, val] of Object.entries(extraEnv ?? {})) {
-      if (isSecretEnvKey(key)) {
+      if (isSecretEnvEntry(key, val)) {
         if (!stripSecretExtraEnv && rejectSecretExtraEnv) {
           throw Object.assign(
             new Error(`Refusing to inject secret environment variable into isolated process: ${key}`),

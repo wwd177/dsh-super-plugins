@@ -79,11 +79,57 @@ function compareSemverDesc(a, b) {
 }
 
 /**
- * 校验中英文 README 中所有相对 Markdown 链接目标存在，且基准链接未滞后于 docs/benchmarks/ 最新报告。
+ * 校对目标路径解析后必须严格落在 realRoot 内。
+ */
+function assertInsideRealRoot(realRoot, targetPath, label) {
+  const realTarget = fs.realpathSync(targetPath);
+  const rel = path.relative(realRoot, realTarget);
+  if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) {
+    throw new Error(`${label} resolves outside root directory`);
+  }
+  return realTarget;
+}
+
+/**
+ * 校验并创建安全的解压父目录，写入前逐级拦截符号链接、Windows 目录 junction 与根外逃逸。
+ */
+export function ensureSafeExtractParent(rootDir, destFile) {
+  const realRoot = fs.realpathSync(rootDir);
+  const backDest = path.relative(realRoot, destFile);
+  if (!backDest || path.isAbsolute(backDest) || backDest === '..' || backDest.startsWith(`..${path.sep}`)) {
+    throw new Error(`Extraction target escapes root directory: ${destFile}`);
+  }
+  const parentDir = path.dirname(destFile);
+  const relParent = path.relative(realRoot, parentDir);
+  if (relParent) {
+    let cur = realRoot;
+    for (const seg of relParent.split(path.sep).filter(Boolean)) {
+      cur = path.join(cur, seg);
+      let st = null;
+      try { st = fs.lstatSync(cur); } catch (err) { if (err.code !== 'ENOENT') throw err; }
+      if (st) {
+        if (st.isSymbolicLink() || !st.isDirectory()) {
+          throw new Error(`Refusing to extract through link or non-directory ancestor: ${cur}`);
+        }
+        if (process.platform === 'win32' && fs.realpathSync(cur).toLowerCase() !== path.resolve(cur).toLowerCase()) {
+          throw new Error(`Refusing to extract through directory junction ancestor: ${cur}`);
+        }
+      } else {
+        fs.mkdirSync(cur);
+      }
+    }
+  }
+  assertInsideRealRoot(realRoot, parentDir, 'Parent directory');
+}
+
+/**
+ * 校验中英文 README 中所有相对 Markdown 链接目标存在，真实路径未逃逸仓库根，且基准链接未滞后于 docs/benchmarks/ 最新报告。
  */
 export function verifyDocsNoDrift(repoRoot) {
   const root = path.resolve(repoRoot);
-  const benchDir = path.join(root, 'docs', 'benchmarks');
+  assert.ok(!fs.lstatSync(root).isSymbolicLink(), `Repository root cannot be a symbolic link: ${root}`);
+  const realRoot = fs.realpathSync(root);
+  const benchDir = path.join(realRoot, 'docs', 'benchmarks');
   let latestBenchmark = null;
   if (fs.existsSync(benchDir)) {
     const candidates = fs.readdirSync(benchDir).filter(f => parseSemverTuple(f) !== null).sort(compareSemverDesc);
@@ -93,8 +139,10 @@ export function verifyDocsNoDrift(repoRoot) {
   const linkRe = /\[[^\]]*\]\(([^)]+)\)/g;
   const checkedLinks = [];
   for (const docRel of ['README.md', 'README.en.md']) {
-    const docPath = path.join(root, docRel);
+    const docPath = path.join(realRoot, docRel);
     assert.ok(fs.existsSync(docPath), `Missing documentation file: ${docRel}`);
+    assert.ok(!fs.lstatSync(docPath).isSymbolicLink(), `Documentation file cannot be a symbolic link: ${docRel}`);
+    assertInsideRealRoot(realRoot, docPath, docRel);
     const text = fs.readFileSync(docPath, 'utf8');
     let match;
     let foundBenchRefs = [];
@@ -104,11 +152,13 @@ export function verifyDocsNoDrift(repoRoot) {
       const cleanRel = rawTarget.split(/[?#]/)[0];
       if (!cleanRel) continue;
       const resolved = path.resolve(path.dirname(docPath), cleanRel);
-      const back = path.relative(root, resolved);
+      const back = path.relative(realRoot, resolved);
       assert.ok(!path.isAbsolute(back) && back !== '..' && !back.startsWith(`..${path.sep}`), `Doc link escapes repository in ${docRel}: ${rawTarget}`);
       assert.ok(fs.existsSync(resolved), `Broken relative link in ${docRel}: ${rawTarget}`);
+      assert.ok(!fs.lstatSync(resolved).isSymbolicLink(), `Doc link cannot target a symbolic link in ${docRel}: ${rawTarget}`);
+      const realTarget = assertInsideRealRoot(realRoot, resolved, `${docRel} -> ${rawTarget}`);
       checkedLinks.push(`${docRel} -> ${cleanRel}`);
-      const normRel = path.relative(root, resolved).replace(/\\/g, '/');
+      const normRel = path.relative(realRoot, realTarget).replace(/\\/g, '/');
       if (/^docs\/benchmarks\/live-benchmark-v\d+\.\d+\.\d+\.md$/.test(normRel)) {
         foundBenchRefs.push(path.basename(normRel));
       }
