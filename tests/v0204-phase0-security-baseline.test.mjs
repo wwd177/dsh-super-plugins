@@ -690,4 +690,42 @@ test('v0.20.4 DSH Phase 0 round3: tail-window >4096B URL secret, truncated PEM/s
   const redStress = redactSecretsInText(escapedStress);
   assert.ok(Date.now() - tEsc < 500);
   assert.equal(redStress.includes('escSecret99'), false);
+
+  assert.equal(redactSecretsInText("https://u:a'b", { truncatedAtEnd: true }).includes("a'b"), false);
+  const urlQuoteSrc = ctx.addSource({
+    label: 'dsh-url-quote-overflow',
+    text: 'process.stdout.write("x".repeat(1024 * 1024 - 20) + " https://user:a\'b" + "Z".repeat(6000) + "@proxy.invalid");',
+  });
+  let errUrlQuote = null;
+  try {
+    await verifyArtifacts({
+      task: { id: 'dsh-t-r3-url-q', cwd, checks: [{ type: 'node_test', path: 'a.mjs', sourceId: urlQuoteSrc.id, sha256: urlQuoteSrc.sha256 }] },
+      sourceStore: ctx,
+      evidenceDir: evDir,
+    });
+  } catch (err) { errUrlQuote = err; }
+  assert.ok(errUrlQuote);
+  const urlQBuf = fs.readFileSync(errUrlQuote.verification.checks[0].evidence.output.stdout.file, 'utf8');
+  assert.equal(urlQBuf.includes("a'b"), false);
+
+  const mismatchPem = 'PREFIX\n-----BEGIN RSA PRIVATE KEY-----\nSECRET_LINE_1\n-----END EC PRIVATE KEY-----\nSTILL_SECRET_TAIL';
+  assert.equal(redactSecretsInText(mismatchPem), 'PREFIX\n[REDACTED_SECRET]');
+
+  const tripleWrapped = JSON.stringify({ b: JSON.stringify({ PGPASSWORD: 'tripleEsc99' }) });
+  const tripleOuter = JSON.stringify({ a: tripleWrapped });
+  assert.equal(redactSecretsInText(tripleOuter).includes('tripleEsc99'), false);
+  assert.equal(isSecretEnvEntry('WRAPPED', tripleWrapped), true);
+
+  const unclosedLine = `PGPASSWORD="unclosedSecret1 ${'msg=ok '.repeat(3000)}`;
+  const tUnc = Date.now();
+  const redUnc = redactSecretsInText(unclosedLine);
+  assert.ok(Date.now() - tUnc < 500);
+  assert.equal(redUnc.includes('unclosedSecret1'), false);
+
+  const manyPairsLine = 'PGPASSWORD="abc" API_KEY=xyz '.repeat(2000);
+  const tMany = Date.now();
+  const redMany = redactSecretsInText(manyPairsLine);
+  assert.ok(Date.now() - tMany < 500);
+  assert.equal(redMany.includes('abc'), false);
+  assert.equal(redMany.includes('xyz'), false);
 });

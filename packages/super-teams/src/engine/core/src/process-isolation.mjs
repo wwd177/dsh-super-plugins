@@ -17,7 +17,7 @@ export const SECRET_ENV_PREFIXES = Object.freeze([
 
 export const SECRET_ENV_KEY_PATTERN = /(?:^|_)(?:API_?KEY|ACCESS_?KEY|SECRET_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|AUTH_?TOKEN|BEARER)(?:$|_)/i;
 
-export const URL_CREDENTIAL_PATTERN = /\b([a-z][a-z0-9+.-]{1,24}:\/\/[^/\s:@"'`]*:)([^/\s@"'`]+)(@)/gi;
+export const URL_CREDENTIAL_PATTERN = /\b([a-z][a-z0-9+.-]{1,24}:\/\/[^/\s:@"`]*:)([^/\s@"`]+)(@)/gi;
 
 const LOW_ENTROPY_NON_SECRETS = new Set([
   'true', 'false', 'null', 'none', 'undefined', 'default',
@@ -128,29 +128,17 @@ function redactPemPrivateKeys(text) {
       continue;
     }
 
-    let searchFrom = hdrEnd + 5;
-    let matchedTailEnd = -1;
-    while (searchFrom < text.length) {
-      const endIdx = text.indexOf('-----END ', searchFrom);
-      if (endIdx < 0) break;
-      const tailEnd = text.indexOf('-----', endIdx + 9);
-      const rawTail = tailEnd >= 0 && tailEnd - endIdx <= 64 ? text.slice(endIdx, tailEnd + 5) : '';
-      if (rawTail && !rawTail.includes('\n') && !rawTail.includes('\r') && /^-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----$/.test(rawTail)) {
-        matchedTailEnd = tailEnd + 5;
-        break;
-      }
-      searchFrom = endIdx + 9;
-    }
-
+    const expectedFooter = rawHdr.replace('-----BEGIN ', '-----END ');
+    const endIdx = text.indexOf(expectedFooter, hdrEnd + 5);
     if (!out) out = [];
     if (idx > outPos) out.push(text.slice(outPos, idx));
     out.push(REDACTED_MARKER);
-    if (matchedTailEnd < 0) {
-      // 未闭合或截断的私钥正文：从合法头遮盖至结尾，绝不原样保留剩余内容
+    if (endIdx < 0) {
+      // 未找到与 BEGIN 同标签的 END 行（含错配 END 标签或截断私钥）：从合法头遮盖至输入末尾
       outPos = text.length;
       break;
     }
-    outPos = matchedTailEnd;
+    outPos = endIdx + expectedFooter.length;
     pos = outPos;
   }
   if (!out) return text;
@@ -159,12 +147,13 @@ function redactPemPrivateKeys(text) {
 }
 
 /**
- * 使用不吞噬普通键值的单趟线性游标扫描器识别并脱敏 `KEY=VAL` / `"KEY":"VAL"` / JSON 转义键值。
- * 对已识别敏感键覆盖任意非空值（含 1-5 字符短口令），且不因外层非敏感键掩盖内层键值。
+ * 使用不吞噬普通键值的最坏严格 $O(N)$ 游标扫描器识别并脱敏 `KEY=VAL` / `"KEY":"VAL"` / 多层 JSON 转义键值。
+ * 通过 `unclosedLimit` 行级缓存确保同行存在大量未闭合引号时每个位置最多扫 1 次。
  */
 function redactKeyValueSecrets(text) {
   if (!text.includes('=') && !text.includes(':')) return text;
-  const keyRe = /\b([A-Za-z0-9_]{2,80})((?:\\["']|["'])?[^\S\r\n]{0,16}[:=][^\S\r\n]{0,16})/g;
+  const keyRe = /\b([A-Za-z0-9_]{2,80})((?:\\{0,8}["'])?[^\S\r\n]{0,16}[:=][^\S\r\n]{0,16})/g;
+  const unclosedLimit = new Map();
   let out = null;
   let outPos = 0;
   let match;
@@ -175,50 +164,74 @@ function redactKeyValueSecrets(text) {
     const valStart = keyRe.lastIndex;
     if (valStart >= text.length) break;
     const firstCh = text[valStart];
-    if (firstCh === '\\' && valStart + 1 < text.length && (text[valStart + 1] === '"' || text[valStart + 1] === "'")) {
-      const q = text[valStart + 1];
-      let j = valStart + 2;
-      let escEnd = -1;
-      while (j < text.length) {
-        const ch = text[j];
-        if (ch === '\r' || ch === '\n' || ch === q) break;
-        if (ch === '\\' && j + 1 < text.length) {
-          if (text[j + 1] === q) {
-            escEnd = j;
-            break;
+    if (firstCh === '\\') {
+      let bs = 1;
+      while (bs < 8 && valStart + bs < text.length && text[valStart + bs] === '\\') bs++;
+      if (valStart + bs < text.length && (text[valStart + bs] === '"' || text[valStart + bs] === "'")) {
+        const q = text[valStart + bs];
+        const escToken = text.slice(valStart, valStart + bs + 1);
+        let escEnd = -1;
+        if ((unclosedLimit.get(escToken) ?? -1) <= valStart) {
+          let j = valStart + escToken.length;
+          while (j < text.length) {
+            const ch = text[j];
+            if (ch === '\r' || ch === '\n' || ch === q) break;
+            if (ch === '\\') {
+              if (text.startsWith(escToken, j)) {
+                escEnd = j;
+                break;
+              }
+              j++;
+              while (j < text.length && text[j] === '\\') j++;
+              continue;
+            }
+            j++;
           }
-          j += 2;
+          if (escEnd < 0) unclosedLimit.set(escToken, j);
+        }
+        if (escEnd >= valStart + escToken.length) {
+          const inner = text.slice(valStart + escToken.length, escEnd);
+          if (inner.length >= 1 && inner !== REDACTED_MARKER) {
+            if (!out) out = [];
+            if (valStart > outPos) out.push(text.slice(outPos, valStart));
+            out.push(`${escToken}${REDACTED_MARKER}${escToken}`);
+            outPos = escEnd + escToken.length;
+            keyRe.lastIndex = outPos;
+          }
           continue;
         }
-        j++;
-      }
-      if (escEnd >= valStart + 2) {
-        const inner = text.slice(valStart + 2, escEnd);
-        if (inner.length >= 1 && inner !== REDACTED_MARKER) {
+        const innerStart = valStart + escToken.length;
+        let bareEnd = innerStart;
+        while (bareEnd < text.length && !/[\s,;'"\r\n}\\]/.test(text[bareEnd])) bareEnd++;
+        const innerBare = text.slice(innerStart, bareEnd);
+        if (innerBare.length >= 1 && innerBare !== REDACTED_MARKER) {
           if (!out) out = [];
-          if (valStart > outPos) out.push(text.slice(outPos, valStart));
-          out.push(`\\${q}${REDACTED_MARKER}\\${q}`);
-          outPos = escEnd + 2;
+          if (innerStart > outPos) out.push(text.slice(outPos, innerStart));
+          out.push(REDACTED_MARKER);
+          outPos = bareEnd;
           keyRe.lastIndex = outPos;
         }
         continue;
       }
     }
     if (firstCh === '"' || firstCh === "'") {
-      let j = valStart + 1;
       let closeIdx = -1;
-      while (j < text.length) {
-        const ch = text[j];
-        if (ch === '\r' || ch === '\n') break;
-        if (ch === '\\') {
-          j += 2;
-          continue;
+      if ((unclosedLimit.get(firstCh) ?? -1) <= valStart) {
+        let j = valStart + 1;
+        while (j < text.length) {
+          const ch = text[j];
+          if (ch === '\r' || ch === '\n') break;
+          if (ch === '\\') {
+            j += 2;
+            continue;
+          }
+          if (ch === firstCh) {
+            closeIdx = j;
+            break;
+          }
+          j++;
         }
-        if (ch === firstCh) {
-          closeIdx = j;
-          break;
-        }
-        j++;
+        if (closeIdx < 0) unclosedLimit.set(firstCh, j);
       }
       if (closeIdx >= 0) {
         const inner = text.slice(valStart + 1, closeIdx);
@@ -262,12 +275,12 @@ function redactKeyValueSecrets(text) {
 }
 
 /**
- * 针对溢出截断输入遮蔽末尾尚未出现闭合分隔符的敏感凭据起始片段（例如超 4096B 尾窗外的 URL 口令前缀）。
+ * 针对溢出截断输入遮蔽末尾尚未出现闭合分隔符的敏感凭据起始片段（例如超 4096B 尾窗外的 URL 口令前缀，含单引号等合法 URL 口令字符）。
  */
 function redactTruncatedTail(text) {
   if (!text) return text;
   if (text.includes('://')) {
-    text = text.replace(/\b([a-z][a-z0-9+.-]{1,24}:\/\/[^/\s:@"'`]*:)([^/\s@"'`]+)$/i, `$1${REDACTED_MARKER}`);
+    text = text.replace(/\b([a-z][a-z0-9+.-]{1,24}:\/\/[^/\s:@"`]*:)([^/\s@"`]+)$/i, `$1${REDACTED_MARKER}`);
   }
   text = text.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/-]+$/i, `$1 ${REDACTED_MARKER}`);
   text = text.replace(/\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9_-]*$/g, REDACTED_MARKER);
