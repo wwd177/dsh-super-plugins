@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 import { Engine } from '../packages/super-teams/src/engine/engine.mjs';
 import { ContextStore } from '../packages/super-teams/src/engine/context.mjs';
@@ -511,5 +511,97 @@ test('v0.20.4 DSH Phase 0 hotfix: NUL/UTF-16LE buffer safety, 7-char password, p
       () => ensureSafeExtractParent(extractRoot, path.join(extractRoot, 'junc', 'sub', 'payload.txt')),
       /link|junction|escapes/i,
     );
+  }
+});
+
+test('v0.20.4 DSH Phase 0 round2: outer JSON key cannot shadow nested secrets, non-ASCII UTF-16LE, 260+ proxy pw, 1MiB overflow & PEM linearity', async t => {
+  const tmp = makeTempDir('dsh-v0204-r2-');
+  const savedNonAscii = process.env.NON_ASCII_API_KEY;
+  process.env.NON_ASCII_API_KEY = '汉汉汉汉汉汉';
+  t.after(() => {
+    if (savedNonAscii === undefined) delete process.env.NON_ASCII_API_KEY;
+    else process.env.NON_ASCII_API_KEY = savedNonAscii;
+    safeRm(tmp);
+  });
+
+  const cwd = path.join(tmp, 'nested-cwd');
+  const evDir = path.join(tmp, 'nested-ev');
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.mkdirSync(evDir, { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'a.mjs'), 'export const x = 1;\n', 'utf8');
+  const ctx = new ContextStore(path.join(tmp, 'nested-ctx'));
+  const nestedSrc = ctx.addSource({
+    label: 'dsh-nested-json-secret',
+    text: [
+      'console.log(JSON.stringify({ message: "PGPASSWORD=sample42" }));',
+      'console.error(JSON.stringify({ message: "PGPASSWORD=sample42" }));',
+      'process.exit(4);',
+    ].join('\n'),
+  });
+  let err1 = null;
+  try {
+    await verifyArtifacts({
+      task: { id: 'dsh-t-nested', cwd, checks: [{ type: 'node_test', path: 'a.mjs', sourceId: nestedSrc.id, sha256: nestedSrc.sha256 }] },
+      sourceStore: ctx,
+      evidenceDir: evDir,
+    });
+  } catch (err) {
+    err1 = err;
+  }
+  assert.ok(err1);
+  const ev1 = err1.verification.checks[0].evidence;
+  for (const s of ['stdout', 'stderr']) {
+    const fileBuf = fs.readFileSync(ev1.output[s].file);
+    const fileText = fileBuf.toString('utf8');
+    assert.equal(fileText.includes('sample42'), false, `${s} file must not retain sample42`);
+    assert.match(fileText, /\[REDACTED_SECRET\]/);
+    assert.equal(fileBuf.length, ev1.output[s].bytes);
+    assert.equal(createHash('sha256').update(fileBuf).digest('hex'), ev1.output[s].sha256);
+  }
+
+  const u16 = Buffer.from('汉汉汉汉汉汉', 'utf16le');
+  assert.equal(u16.includes(0), false);
+  const redU16 = redactSecretsInBuffer(u16);
+  assert.equal(redU16.indexOf(u16), -1);
+  assert.match(redU16.toString('utf8'), /\[REDACTED_SECRET\]/);
+
+  const longPw = 'P'.repeat(260);
+  const longProxy = `https://alice:${longPw}@proxy.invalid:8080`;
+  assert.equal(isSecretEnvEntry('HTTPS_PROXY', longProxy), true);
+  assert.throws(
+    () => buildIsolatedTestEnv(path.join(tmp, 'iso-long-proxy'), { extraEnv: { HTTPS_PROXY: longProxy } }),
+    err => err.code === 'SECRET_ENV_FORBIDDEN',
+  );
+  assert.equal(redactSecretsInText(longProxy).includes(longPw), false);
+
+  const crossSrc = ctx.addSource({
+    label: 'dsh-cross-1mib',
+    text: 'process.stdout.write("x".repeat(1024 * 1024 - 12) + " sk-crossboundarysecret0123456789abcdef");',
+  });
+  let err2 = null;
+  try {
+    await verifyArtifacts({
+      task: { id: 'dsh-t-cross', cwd, checks: [{ type: 'node_test', path: 'a.mjs', sourceId: crossSrc.id, sha256: crossSrc.sha256 }] },
+      sourceStore: ctx,
+      evidenceDir: evDir,
+    });
+  } catch (err) {
+    err2 = err;
+  }
+  assert.ok(err2);
+  assert.match(err2.message, /output limit/i);
+  const ev2Out = err2.verification.checks[0].evidence.output.stdout;
+  const crossBuf = fs.readFileSync(ev2Out.file);
+  assert.ok(crossBuf.length <= 1024 * 1024);
+  assert.equal(crossBuf.toString('utf8').includes('sk-cross'), false);
+  assert.equal(crossBuf.length, ev2Out.bytes);
+  assert.equal(createHash('sha256').update(crossBuf).digest('hex'), ev2Out.sha256);
+
+  for (const count of [500, 1000]) {
+    const pemNoise = `${'-----BEGIN RSA PRIVATE KEY-----\n' + 'A'.repeat(200)}`.repeat(count);
+    const t0 = Date.now();
+    const res = redactSecretsInText(pemNoise);
+    assert.ok(Date.now() - t0 < 500);
+    assert.equal(res, pemNoise);
   }
 });

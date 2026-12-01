@@ -361,6 +361,9 @@ async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, t
   const testTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sa-v-'));
   let iso = null;
   let bytes = 0, reason = null, code = null, signal = null;
+  const overflowTailWindow = 4096;
+  let overflowCaptureBytes = 0;
+  let overflowed = false;
   const chunks = { stdout: [], stderr: [] };
   const rawBuffers = {};
   let output = null;
@@ -385,11 +388,30 @@ async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, t
       };
       const timer = setTimeout(() => stop(`${label} timed out`), timeoutMs);
       for (const stream of ['stdout', 'stderr']) child[stream].on('data', chunk => {
-        const remaining = Math.max(0, outputLimit - bytes);
-        const kept = chunk.subarray(0, remaining);
-        if (kept.length) chunks[stream].push(Buffer.from(kept));
-        bytes += kept.length;
-        if (chunk.length > remaining) stop(`${label} output limit exceeded`);
+        if (!overflowed) {
+          const remaining = Math.max(0, outputLimit - bytes);
+          const kept = chunk.subarray(0, remaining);
+          if (kept.length) chunks[stream].push(Buffer.from(kept));
+          bytes += kept.length;
+          if (chunk.length > remaining) {
+            overflowed = true;
+            const extra = chunk.subarray(remaining, remaining + overflowTailWindow);
+            if (extra.length) {
+              chunks[stream].push(Buffer.from(extra));
+              overflowCaptureBytes += extra.length;
+            }
+            stop(`${label} output limit exceeded`);
+          }
+        } else {
+          const tailRemaining = Math.max(0, overflowTailWindow - overflowCaptureBytes);
+          if (tailRemaining > 0) {
+            const extra = chunk.subarray(0, tailRemaining);
+            if (extra.length) {
+              chunks[stream].push(Buffer.from(extra));
+              overflowCaptureBytes += extra.length;
+            }
+          }
+        }
       });
       child.on('error', error => { reason = `${label} launch failed: ${error.message}`; });
       child.on('close', (exitCode, exitSignal) => {
@@ -402,15 +424,21 @@ async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, t
       });
     });
 
+    let remainingBudget = outputLimit;
     output = Object.fromEntries(['stdout', 'stderr'].map(stream => {
       const merged = chunks[stream].length ? Buffer.concat(chunks[stream]) : Buffer.alloc(0);
-      const data = redactSecretsInBuffer(merged);
-      if (data.length) fs.writeSync(descriptors[stream], data);
+      let data = redactSecretsInBuffer(merged);
+      const clipped = data.length > remainingBudget;
+      if (clipped) {
+        data = data.subarray(0, remainingBudget);
+      }
+      remainingBudget = Math.max(0, remainingBudget - data.length);
+      if (data.length) fs.writeFileSync(descriptors[stream], data);
       fs.closeSync(descriptors[stream]);
       delete descriptors[stream];
       rawBuffers[stream] = data;
       const previewRaw = data.subarray(0, 4096).toString('utf8').replace(/\0/g, '');
-      return [stream, { file: files[stream], bytes: data.length, sha256: hash(data), preview: redactSecretsInText(previewRaw), truncated: data.length > 4096 }];
+      return [stream, { file: files[stream], bytes: data.length, sha256: hash(data), preview: redactSecretsInText(previewRaw), truncated: data.length > 4096 || clipped }];
     }));
   } finally {
     Object.values(descriptors || {}).forEach(fd => { try { fs.closeSync(fd); } catch {} });
