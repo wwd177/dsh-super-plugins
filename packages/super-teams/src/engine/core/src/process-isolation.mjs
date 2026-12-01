@@ -17,7 +17,7 @@ export const SECRET_ENV_PREFIXES = Object.freeze([
 
 export const SECRET_ENV_KEY_PATTERN = /(?:^|_)(?:API_?KEY|ACCESS_?KEY|SECRET_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|CREDENTIAL|PRIVATE_?KEY|AUTH_?TOKEN|BEARER)(?:$|_)/i;
 
-export const URL_CREDENTIAL_PATTERN = /\b([a-z][a-z0-9+.-]{1,24}:\/\/[^/\s:@"'`]{0,128}:)([^/\s@"'`]+)(@)/gi;
+export const URL_CREDENTIAL_PATTERN = /\b([a-z][a-z0-9+.-]{1,24}:\/\/[^/\s:@"'`]*:)([^/\s@"'`]+)(@)/gi;
 
 const LOW_ENTROPY_NON_SECRETS = new Set([
   'true', 'false', 'null', 'none', 'undefined', 'default',
@@ -52,7 +52,10 @@ export function isSecretEnvKey(key) {
  */
 export function isSecretEnvEntry(key, value) {
   if (isSecretEnvKey(key)) return true;
-  if (typeof value === 'string' && hasEmbeddedUrlCredentials(value)) return true;
+  if (typeof value === 'string') {
+    if (hasEmbeddedUrlCredentials(value)) return true;
+    if (redactKeyValueSecrets(value) !== value) return true;
+  }
   return false;
 }
 
@@ -119,31 +122,35 @@ function redactPemPrivateKeys(text) {
     const idx = text.indexOf('-----BEGIN ', pos);
     if (idx < 0) break;
     const hdrEnd = text.indexOf('-----', idx + 11);
-    if (hdrEnd < 0 || hdrEnd - idx > 64) {
+    const rawHdr = hdrEnd >= 0 && hdrEnd - idx <= 64 ? text.slice(idx, hdrEnd + 5) : '';
+    if (!rawHdr || rawHdr.includes('\n') || rawHdr.includes('\r') || !/^-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----$/.test(rawHdr)) {
       pos = idx + 11;
       continue;
     }
-    const header = text.slice(idx, hdrEnd + 5);
-    if (!/^-----BEGIN [A-Z0-9 ]{0,40}PRIVATE KEY-----$/.test(header)) {
-      pos = hdrEnd + 5;
-      continue;
+
+    let searchFrom = hdrEnd + 5;
+    let matchedTailEnd = -1;
+    while (searchFrom < text.length) {
+      const endIdx = text.indexOf('-----END ', searchFrom);
+      if (endIdx < 0) break;
+      const tailEnd = text.indexOf('-----', endIdx + 9);
+      const rawTail = tailEnd >= 0 && tailEnd - endIdx <= 64 ? text.slice(endIdx, tailEnd + 5) : '';
+      if (rawTail && !rawTail.includes('\n') && !rawTail.includes('\r') && /^-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----$/.test(rawTail)) {
+        matchedTailEnd = tailEnd + 5;
+        break;
+      }
+      searchFrom = endIdx + 9;
     }
-    const endIdx = text.indexOf('-----END ', hdrEnd + 5);
-    if (endIdx < 0) break;
-    const tailEnd = text.indexOf('-----', endIdx + 9);
-    if (tailEnd < 0 || tailEnd - endIdx > 64) {
-      pos = endIdx + 9;
-      continue;
-    }
-    const footer = text.slice(endIdx, tailEnd + 5);
-    if (!/^-----END [A-Z0-9 ]{0,40}PRIVATE KEY-----$/.test(footer)) {
-      pos = tailEnd + 5;
-      continue;
-    }
+
     if (!out) out = [];
     if (idx > outPos) out.push(text.slice(outPos, idx));
     out.push(REDACTED_MARKER);
-    outPos = tailEnd + 5;
+    if (matchedTailEnd < 0) {
+      // 未闭合或截断的私钥正文：从合法头遮盖至结尾，绝不原样保留剩余内容
+      outPos = text.length;
+      break;
+    }
+    outPos = matchedTailEnd;
     pos = outPos;
   }
   if (!out) return text;
@@ -152,11 +159,12 @@ function redactPemPrivateKeys(text) {
 }
 
 /**
- * 使用不吞噬普通键值的线性游标扫描器识别并脱敏 `KEY=VAL` / `"KEY":"VAL"`，防止外层非敏感键（如 `message`）吞掉内层敏感键值对。
+ * 使用不吞噬普通键值的单趟线性游标扫描器识别并脱敏 `KEY=VAL` / `"KEY":"VAL"` / JSON 转义键值。
+ * 对已识别敏感键覆盖任意非空值（含 1-5 字符短口令），且不因外层非敏感键掩盖内层键值。
  */
 function redactKeyValueSecrets(text) {
   if (!text.includes('=') && !text.includes(':')) return text;
-  const keyRe = /\b([A-Za-z0-9_]{2,80})(["']?[^\S\r\n]{0,16}[:=][^\S\r\n]{0,16})/g;
+  const keyRe = /\b([A-Za-z0-9_]{2,80})((?:\\["']|["'])?[^\S\r\n]{0,16}[:=][^\S\r\n]{0,16})/g;
   let out = null;
   let outPos = 0;
   let match;
@@ -168,15 +176,28 @@ function redactKeyValueSecrets(text) {
     if (valStart >= text.length) break;
     const firstCh = text[valStart];
     if (firstCh === '\\' && valStart + 1 < text.length && (text[valStart + 1] === '"' || text[valStart + 1] === "'")) {
-      const escQuote = `\\${text[valStart + 1]}`;
-      const escEnd = text.indexOf(escQuote, valStart + 2);
-      const lineBreak = text.indexOf('\n', valStart + 2);
-      if (escEnd > valStart + 2 && (lineBreak < 0 || escEnd < lineBreak)) {
+      const q = text[valStart + 1];
+      let j = valStart + 2;
+      let escEnd = -1;
+      while (j < text.length) {
+        const ch = text[j];
+        if (ch === '\r' || ch === '\n' || ch === q) break;
+        if (ch === '\\' && j + 1 < text.length) {
+          if (text[j + 1] === q) {
+            escEnd = j;
+            break;
+          }
+          j += 2;
+          continue;
+        }
+        j++;
+      }
+      if (escEnd >= valStart + 2) {
         const inner = text.slice(valStart + 2, escEnd);
-        if (inner.length >= 6 && inner !== REDACTED_MARKER) {
+        if (inner.length >= 1 && inner !== REDACTED_MARKER) {
           if (!out) out = [];
           if (valStart > outPos) out.push(text.slice(outPos, valStart));
-          out.push(`${escQuote}${REDACTED_MARKER}${escQuote}`);
+          out.push(`\\${q}${REDACTED_MARKER}\\${q}`);
           outPos = escEnd + 2;
           keyRe.lastIndex = outPos;
         }
@@ -201,7 +222,7 @@ function redactKeyValueSecrets(text) {
       }
       if (closeIdx >= 0) {
         const inner = text.slice(valStart + 1, closeIdx);
-        if (inner.length >= 6 && inner !== REDACTED_MARKER) {
+        if (inner.length >= 1 && inner !== REDACTED_MARKER) {
           if (!out) out = [];
           if (valStart > outPos) out.push(text.slice(outPos, valStart));
           out.push(`${firstCh}${REDACTED_MARKER}${firstCh}`);
@@ -210,12 +231,11 @@ function redactKeyValueSecrets(text) {
         }
         continue;
       }
-      // 引号未闭合：回落到 bare 扫读保护前缀后的明文内容
       const innerStart = valStart + 1;
       let bareEnd = innerStart;
       while (bareEnd < text.length && !/[\s,;'"\r\n}]/.test(text[bareEnd])) bareEnd++;
       const innerBare = text.slice(innerStart, bareEnd);
-      if (innerBare.length >= 6 && innerBare !== REDACTED_MARKER) {
+      if (innerBare.length >= 1 && innerBare !== REDACTED_MARKER) {
         if (!out) out = [];
         if (innerStart > outPos) out.push(text.slice(outPos, innerStart));
         out.push(REDACTED_MARKER);
@@ -228,7 +248,7 @@ function redactKeyValueSecrets(text) {
     let endIdx = valStart;
     while (endIdx < text.length && !/[\s,;'"\r\n}]/.test(text[endIdx])) endIdx++;
     const bareVal = text.slice(valStart, endIdx);
-    if (bareVal.length >= 6 && bareVal !== REDACTED_MARKER) {
+    if (bareVal.length >= 1 && bareVal !== REDACTED_MARKER) {
       if (!out) out = [];
       if (valStart > outPos) out.push(text.slice(outPos, valStart));
       out.push(REDACTED_MARKER);
@@ -239,6 +259,19 @@ function redactKeyValueSecrets(text) {
   if (!out) return text;
   if (outPos < text.length) out.push(text.slice(outPos));
   return out.join('');
+}
+
+/**
+ * 针对溢出截断输入遮蔽末尾尚未出现闭合分隔符的敏感凭据起始片段（例如超 4096B 尾窗外的 URL 口令前缀）。
+ */
+function redactTruncatedTail(text) {
+  if (!text) return text;
+  if (text.includes('://')) {
+    text = text.replace(/\b([a-z][a-z0-9+.-]{1,24}:\/\/[^/\s:@"'`]*:)([^/\s@"'`]+)$/i, `$1${REDACTED_MARKER}`);
+  }
+  text = text.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/-]+$/i, `$1 ${REDACTED_MARKER}`);
+  text = text.replace(/\b(?:sk-|gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9_-]*$/g, REDACTED_MARKER);
+  return text;
 }
 
 function expandSecretVariants(secretValues, sourceEnv) {
@@ -278,7 +311,7 @@ function replaceBufferSequence(haystack, needleBuf, replBuf) {
 /**
  * 对文本执行双层凭据脱敏（精确匹配宿主敏感环境变量原值及其常见编码形式 + 常见密钥前缀、URL 内嵌口令与键值模式）。
  */
-export function redactSecretsInText(input, { secretValues = null, sourceEnv = process.env } = {}) {
+export function redactSecretsInText(input, { secretValues = null, sourceEnv = process.env, truncatedAtEnd = false } = {}) {
   if (input === null || input === undefined) return '';
   let text = typeof input === 'string' ? input : String(input);
   if (!text) return text;
@@ -298,7 +331,11 @@ export function redactSecretsInText(input, { secretValues = null, sourceEnv = pr
     text = text.replace(new RegExp(URL_CREDENTIAL_PATTERN.source, 'gi'), `$1${REDACTED_MARKER}$3`);
   }
   text = text.replace(/\b(Bearer)\s+[A-Za-z0-9._~+/-]{16,}=*/gi, `$1 ${REDACTED_MARKER}`);
-  return redactKeyValueSecrets(text);
+  text = redactKeyValueSecrets(text);
+  if (truncatedAtEnd) {
+    text = redactTruncatedTail(text);
+  }
+  return text;
 }
 
 /**
@@ -349,7 +386,7 @@ export function redactSecretsInBuffer(buf, opts = {}) {
       if (i > start) {
         const seg = work.subarray(start, i);
         const segText = seg.toString('utf8');
-        const segRed = redactSecretsInText(segText, opts);
+        const segRed = redactSecretsInText(segText, i === work.length ? opts : { ...opts, truncatedAtEnd: false });
         if (segRed !== segText) {
           segParts.push(Buffer.from(segRed, 'utf8'));
           segMutated = true;

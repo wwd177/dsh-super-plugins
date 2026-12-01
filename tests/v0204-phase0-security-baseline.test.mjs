@@ -602,6 +602,92 @@ test('v0.20.4 DSH Phase 0 round2: outer JSON key cannot shadow nested secrets, n
     const t0 = Date.now();
     const res = redactSecretsInText(pemNoise);
     assert.ok(Date.now() - t0 < 500);
-    assert.equal(res, pemNoise);
+    assert.equal(res, '[REDACTED_SECRET]');
   }
+});
+
+test('v0.20.4 DSH Phase 0 round3: tail-window >4096B URL secret, truncated PEM/short invalid BEGIN, 1-5 char KV, escaped JSON & linear scan', async t => {
+  const tmp = makeTempDir('dsh-v0204-r3-');
+  t.after(() => safeRm(tmp));
+
+  const cwd = path.join(tmp, 'r3-cwd');
+  const evDir = path.join(tmp, 'r3-ev');
+  fs.mkdirSync(cwd, { recursive: true });
+  fs.mkdirSync(evDir, { recursive: true });
+  fs.writeFileSync(path.join(cwd, 'a.mjs'), 'export const x = 1;\n', 'utf8');
+  const ctx = new ContextStore(path.join(tmp, 'r3-ctx'));
+
+  const urlOverflowSrc = ctx.addSource({
+    label: 'dsh-url-overflow-past-tail',
+    text: 'process.stdout.write("x".repeat(1024 * 1024 - 20) + " https://user:" + "Z".repeat(6000) + "@proxy.invalid");',
+  });
+  let errUrl = null;
+  try {
+    await verifyArtifacts({
+      task: { id: 'dsh-t-r3-url', cwd, checks: [{ type: 'node_test', path: 'a.mjs', sourceId: urlOverflowSrc.id, sha256: urlOverflowSrc.sha256 }] },
+      sourceStore: ctx,
+      evidenceDir: evDir,
+    });
+  } catch (err) {
+    errUrl = err;
+  }
+  assert.ok(errUrl);
+  assert.match(errUrl.message, /output limit/i);
+  const urlEv = errUrl.verification.checks[0].evidence.output.stdout;
+  const urlBuf = fs.readFileSync(urlEv.file);
+  assert.ok(urlBuf.length <= 1024 * 1024);
+  assert.equal(urlBuf.toString('utf8').includes('ZZZZ'), false);
+  assert.equal(urlBuf.length, urlEv.bytes);
+  assert.equal(createHash('sha256').update(urlBuf).digest('hex'), urlEv.sha256);
+
+  const truncPemSrc = ctx.addSource({
+    label: 'dsh-truncated-pem-file',
+    text: 'process.stderr.write("PREFIX\\n-----BEGIN RSA PRIVATE KEY-----\\nMIIEowIBAAKCAQEAsecretbody\\n"); process.exit(5);',
+  });
+  let errPem = null;
+  try {
+    await verifyArtifacts({
+      task: { id: 'dsh-t-r3-pem', cwd, checks: [{ type: 'node_test', path: 'a.mjs', sourceId: truncPemSrc.id, sha256: truncPemSrc.sha256 }] },
+      sourceStore: ctx,
+      evidenceDir: evDir,
+    });
+  } catch (err) {
+    errPem = err;
+  }
+  assert.ok(errPem);
+  const pemEv = errPem.verification.checks[0].evidence.output.stderr;
+  const pemDisk = fs.readFileSync(pemEv.file, 'utf8');
+  assert.equal(pemDisk.includes('MIIEowIBAAKCAQEAsecretbody'), false);
+  assert.match(pemDisk, /\[REDACTED_SECRET\]/);
+
+  const shortBadBegin = '-----BEGIN BAD\n-----BEGIN RSA PRIVATE KEY-----\nTOPSECRETBODY\n-----END RSA PRIVATE KEY-----';
+  const redBadBegin = redactSecretsInText(shortBadBegin);
+  assert.equal(redBadBegin.includes('TOPSECRETBODY'), false);
+  assert.match(redBadBegin, /\[REDACTED_SECRET\]/);
+
+  const shortKv = redactSecretsInText('PGPASSWORD=a1 {"API_KEY":"xyz"} SECRET=k');
+  assert.equal(shortKv.includes('=a1'), false);
+  assert.equal(shortKv.includes('"xyz"'), false);
+  assert.equal(shortKv.includes('=k'), false);
+  assert.match(shortKv, /\[REDACTED_SECRET\]/);
+
+  const dblJson = JSON.stringify({ message: JSON.stringify({ PGPASSWORD: 'sample42' }) });
+  const redDbl = redactSecretsInText(dblJson);
+  assert.equal(redDbl.includes('sample42'), false);
+  assert.match(redDbl, /\[REDACTED_SECRET\]/);
+  assert.equal(isSecretEnvEntry('APP_NOTES', 'PGPASSWORD=abc'), true);
+  assert.throws(
+    () => buildIsolatedTestEnv(path.join(tmp, 'iso-nested-kv'), { extraEnv: { APP_NOTES: 'PGPASSWORD=abc' } }),
+    err => err.code === 'SECRET_ENV_FORBIDDEN',
+  );
+
+  const longUserUrl = `https://${'u'.repeat(135)}:LongUserSecret99@proxy.invalid:8080`;
+  assert.equal(isSecretEnvEntry('HTTPS_PROXY', longUserUrl), true);
+  assert.equal(redactSecretsInText(longUserUrl).includes('LongUserSecret99'), false);
+
+  const escapedStress = `${'{"m":"x=\\"a\\""}'.repeat(2000)} {"DEEPSEEK_API_KEY":"\\"escSecret99\\""}`;
+  const tEsc = Date.now();
+  const redStress = redactSecretsInText(escapedStress);
+  assert.ok(Date.now() - tEsc < 500);
+  assert.equal(redStress.includes('escSecret99'), false);
 });

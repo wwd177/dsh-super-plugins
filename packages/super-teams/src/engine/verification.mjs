@@ -427,7 +427,7 @@ async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, t
     let remainingBudget = outputLimit;
     output = Object.fromEntries(['stdout', 'stderr'].map(stream => {
       const merged = chunks[stream].length ? Buffer.concat(chunks[stream]) : Buffer.alloc(0);
-      let data = redactSecretsInBuffer(merged);
+      let data = redactSecretsInBuffer(merged, { truncatedAtEnd: overflowed });
       const clipped = data.length > remainingBudget;
       if (clipped) {
         data = data.subarray(0, remainingBudget);

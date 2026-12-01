@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-01T16:35:03.411Z",
+  "generatedAt": "2026-12-01T16:57:35.296Z",
   "versions": {
     "engine": "0.20.4-dsh.1",
     "superagent": "1.25.4-dsh.1",
@@ -42,7 +42,7 @@
     "packages/super-teams/src/engine/approvals.mjs": "0fd85abb17ae65966617a1ba1e3fa577ca028fbfac976dd53143ffa13221ed8b",
     "packages/super-teams/src/engine/artifact-snapshots.mjs": "97d86bf570791d98a5ecec5bb087979f7368f27af1ec5f801a6345eb38614134",
     "packages/super-teams/src/engine/context.mjs": "c0db4de4eb648e66fe6d98074f889d53cfaa9f8a005af788e4e542df92dda90a",
-    "packages/super-teams/src/engine/core/core-lock.json": "6a1df115a0ecc84a8eef713f290c452afed952c3cc7a7b08398e644f9b68a169",
+    "packages/super-teams/src/engine/core/core-lock.json": "a75666f0ac9432838bb23e4f21b64c55b77518a473b197faa93522dbb5a0da7b",
     "packages/super-teams/src/engine/core/index.mjs": "bc0eedfe32e88ccd04346010ae4495e762de4a69a838149ea4e64d16fa161ffb",
     "packages/super-teams/src/engine/core/src/bench-harness.mjs": "1fb9e3a787c533e2fb8ffdf757298cc1e9fed86a73edb1c6913f3a1b60710a23",
     "packages/super-teams/src/engine/core/src/budget-guard.mjs": "f74804ef0ccb7b732f5f10feac72a7b5bfb8d2df5aa6e5d5d92c154a312f9a05",
@@ -53,7 +53,7 @@
     "packages/super-teams/src/engine/core/src/git-worktree.mjs": "1060174b0ff486fa6f3ec513ce0e6d7d48aa3c70e734226c0b13501d5f3c3058",
     "packages/super-teams/src/engine/core/src/github-readonly.mjs": "7bc6689ce2fee693cf7fad73aa5d7689a31c5232ff0f5ba0fb29aad44c46c9a8",
     "packages/super-teams/src/engine/core/src/goal-criteria.mjs": "e0a769201a8a54ce5dcf52c62fd707de6c37a7c5d108fdfd1251f16a70e0ff9d",
-    "packages/super-teams/src/engine/core/src/process-isolation.mjs": "bd25d63bddf807ed13075855738f10b88babc0a923fb68d6258d4b4b5b9933d5",
+    "packages/super-teams/src/engine/core/src/process-isolation.mjs": "9db0f31c1a9ed3ceb03dfdf93e19843d04daa6f0c6d5bc7f92ef898babacb56d",
     "packages/super-teams/src/engine/core/src/remote-delivery.mjs": "3947d7562b662ed3e7adecf804cda3b76ae90855b81f53cc8e50af66ce74e1b4",
     "packages/super-teams/src/engine/delivery-export.mjs": "2737551ec1564d075b2a0f2c999bd677dea0e79ace553617460652d2344edbce",
     "packages/super-teams/src/engine/dsh-adapter.mjs": "0fa6b00f8a3c0e255ba9cae469ba89654642efcc54aa60901737bfab08f09856",
@@ -71,7 +71,7 @@
     "packages/super-teams/src/engine/vendor/yazl.cjs": "a490007fdcd1583f09b1a43aa572df26a6a528c10744b8c9da046cb94d57d6de",
     "packages/super-teams/src/engine/vendor/yazl.LICENSE": "b303783d5eb7ca50b853ffa5f145e4e7998fab339831d848f507ca6cd970577a",
     "packages/super-teams/src/engine/vendor/ZIP-SOURCES.json": "09c103627dcf15fab11f7b1157fd85c1fa557533da73d047543db22de942766e",
-    "packages/super-teams/src/engine/verification.mjs": "f56237298071a5aa6460c207a2d6de6a94cea575cb6a58907e3fe4d4136e15a1",
+    "packages/super-teams/src/engine/verification.mjs": "6f05bce4d489d4b228514aa1074904517c4e2732a3ea21b6a52f76393b65eb58",
     "packages/super-teams/src/engine/version.mjs": "04d34b5ccbb8e9bd37ab7a76cee886a010cb745c96f9f099053ccc55e5bd0705",
     "packages/super-teams/src/runtime.mjs": "d3158eb634a6e1e23398584ba5096ca12306ca08574d025e3fc56986043334c2",
     "packages/super-teams/THIRD_PARTY_LICENSES/@modelcontextprotocol__core@2.4.0-LICENSE": "0382b0057770ca05e9c350a50aa3b1c1fea84da0bc81d723bf00b9aa841be58a",
@@ -122,7 +122,7 @@
     "tests/v0201-delivery-completeness.test.mjs": "16848b0bae0452100fb4696766c600ba82313612894b57f5a049c4d298a2bbbe",
     "tests/v0202-dsh-desktop-workbench.test.mjs": "17a46a4e99c43e1adb47d6b3eaa489ab864c85b62c90bc66858643efe39f8211",
     "tests/v0203-bug-hunt.test.mjs": "6ed5d75d29ed32f81ed2a739f575db976e1650daca025c49513cdb4ae37150d3",
-    "tests/v0204-phase0-security-baseline.test.mjs": "fb394919f67c0bb2bfd7d7c563ccddebcf8bb1409e15a42bdb50d3956226c0d7",
+    "tests/v0204-phase0-security-baseline.test.mjs": "ae6de9dba3de7358a51cf5a0e4b94194cb5c3b1e4dd941a242753f5c05996edf",
     "tests/verify-native.mjs": "7acf5fafee684e14ea7a119690419fa50fcc8959b6d05a7b0ce4d4004cc621a4"
   }
 }
