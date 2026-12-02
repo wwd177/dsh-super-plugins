@@ -417,6 +417,8 @@ export class DshSuperTeamsRuntime {
           ...(a.budget !== undefined ? { budget: a.budget } : {}),
           ...(a.allowedRemoteRepos !== undefined ? { allowedRemoteRepos: a.allowedRemoteRepos } : {}),
           ...(a.contextSliceMode !== undefined ? { contextSliceMode: a.contextSliceMode } : {}),
+          ...(a.prefixCacheMode !== undefined ? { prefixCacheMode: a.prefixCacheMode } : {}),
+          ...(a.autoRepoMap !== undefined ? { autoRepoMap: a.autoRepoMap } : {}),
           ...(a.strictContracts !== undefined ? { strictContracts: a.strictContracts } : {}),
           ...(a.modelPolicy !== undefined ? { modelPolicy: a.modelPolicy } : {}),
           ...(a.checkpointResume !== undefined ? { checkpointResume: a.checkpointResume } : {}),
@@ -453,6 +455,8 @@ export class DshSuperTeamsRuntime {
           control: created.control,
           workspaceMode: created.workspaceMode ?? 'isolated',
           ...(created.baseCommit ? { baseCommit: created.baseCommit } : {}),
+          ...(created.prefixCacheMode ? { prefixCacheMode: created.prefixCacheMode } : {}),
+          ...(created.autoRepoMap !== undefined ? { autoRepoMap: created.autoRepoMap } : {}),
           sessionId: created.sessionId ?? null,
           openedInSidebar: true,
           members: created.members.map(m => ({ id: m.id, name: m.name, role: m.role })),
@@ -475,6 +479,8 @@ export class DshSuperTeamsRuntime {
         });
       }
       if (a.action === 'graph') return engine.getTeamGraph(a.teamId);
+      if (a.action === 'telemetry') return engine.getTeamTelemetry(a.teamId);
+      if (a.action === 'repo_map') return engine.getTeamRepoMap(a.teamId);
       if (a.action === 'accept_checked') return engine.acceptAllChecked(a.teamId, { actor });
       if (a.action === 'merge_preview' || a.action === 'merge_apply') {
         return engine.mergeTeam(a.teamId, {

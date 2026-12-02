@@ -18,6 +18,9 @@ import {
   validateGitRepoSync,
 } from './git-worktree.mjs';
 import { CORE_VERSION } from './core/src/core-version.mjs';
+import { buildRepoMap } from './core/src/repo-map.mjs';
+import { createStallWatchdog } from './core/src/stall-watchdog.mjs';
+import { normalizeTokenUsage, summarizeTeamTelemetry } from './core/src/telemetry.mjs';
 import { DeliveryService } from './core/src/delivery-service.mjs';
 import { BudgetGuard, normalizeBudgetConfig } from './core/src/budget-guard.mjs';
 import { killProcessTree, redactSecretsInText } from './core/src/process-isolation.mjs';
@@ -235,6 +238,11 @@ function newTask(input, team, id = randomUUID()) {
     error: null,
     runtimeError: null,
     executionUnresolved: false,
+    phaseTimings: null,
+    normalizedUsage: null,
+    eventLogStats: null,
+    watchdogAlerts: [],
+    attemptTelemetryLedger: [],
     createdAt: now(),
     updatedAt: now(),
   };
@@ -296,6 +304,7 @@ export class Engine extends EventEmitter {
     this.finishing = new Map();
     this.liveActivity = new Map();
     this.attemptExecutionEnvs = new Map();
+    this.attemptTelemetry = new Map();
     this.budgetGuard = null;
     this.delivery = new DeliveryService({
       engine: this,
@@ -483,7 +492,7 @@ export class Engine extends EventEmitter {
       maxConcurrent: payload.maxConcurrent ?? payload.maxInFlight ?? this.maxConcurrent,
     });
   }
-  createTeam({ requestId, name, goal, members, tasks, sessionId, workspaceMode = 'isolated', repoPath, budget, allowedRemoteRepos, contextSliceMode, strictContracts, modelPolicy, checkpointResume, retryOnVerificationFailure, worktreeAcceleration }) {
+  createTeam({ requestId, name, goal, members, tasks, sessionId, workspaceMode = 'isolated', repoPath, budget, allowedRemoteRepos, contextSliceMode, prefixCacheMode, autoRepoMap, strictContracts, modelPolicy, checkpointResume, retryOnVerificationFailure, worktreeAcceleration }) {
     this._ready();
     if ([requestId, name, goal].some(value => typeof value !== 'string' || !value.trim())) throw new Error('Team requestId, name and goal are required');
     if (name.length > 200 || goal.length > 16000) throw new Error('Team name or goal exceeds the supported length');
@@ -491,6 +500,12 @@ export class Engine extends EventEmitter {
     if (!['isolated', 'git-worktree'].includes(workspaceMode)) throw new Error('workspaceMode must be "isolated" or "git-worktree"');
     if (contextSliceMode !== undefined && contextSliceMode !== null && !['default', 'contract-first'].includes(contextSliceMode)) {
       throw new Error('contextSliceMode must be "default" or "contract-first"');
+    }
+    if (prefixCacheMode !== undefined && prefixCacheMode !== null && !['legacy', 'stable-first'].includes(prefixCacheMode)) {
+      throw new Error('prefixCacheMode must be "legacy" or "stable-first"');
+    }
+    if (autoRepoMap !== undefined && autoRepoMap !== null && typeof autoRepoMap !== 'boolean') {
+      throw new Error('autoRepoMap must be boolean');
     }
     if (strictContracts !== undefined && strictContracts !== null && typeof strictContracts !== 'boolean') {
       throw new Error('strictContracts must be boolean');
@@ -529,6 +544,8 @@ export class Engine extends EventEmitter {
       ...(normalizedBudget ? { budget: normalizedBudget } : {}),
       ...(cleanAllowedRepos ? { allowedRemoteRepos: cleanAllowedRepos } : {}),
       ...(contextSliceMode !== undefined && contextSliceMode !== null ? { contextSliceMode } : {}),
+      ...(prefixCacheMode !== undefined && prefixCacheMode !== null ? { prefixCacheMode } : {}),
+      ...(autoRepoMap !== undefined && autoRepoMap !== null ? { autoRepoMap } : {}),
       ...(strictContracts !== undefined && strictContracts !== null ? { strictContracts } : {}),
       ...(normalizedModelPolicy ? { modelPolicy: normalizedModelPolicy } : {}),
       ...(checkpointResume !== undefined && checkpointResume !== null ? { checkpointResume } : {}),
@@ -541,6 +558,9 @@ export class Engine extends EventEmitter {
       return this.getTeam(prior.teamId);
     }
     const cleanSessionId = typeof sessionId === 'string' && sessionId.trim() ? sessionId.trim() : null;
+    const initialRepoMap = autoRepoMap === true && gitRepo
+      ? buildRepoMap({ repoPath: gitRepo.repoPath, baseCommit: gitRepo.baseCommit })
+      : null;
     const team = {
       id: randomUUID(),
       requestId,
@@ -549,6 +569,9 @@ export class Engine extends EventEmitter {
       ...(cleanAllowedRepos ? { allowedRemoteRepos: cleanAllowedRepos } : {}),
       ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
       ...(contextSliceMode !== undefined && contextSliceMode !== null ? { contextSliceMode } : {}),
+      ...(prefixCacheMode !== undefined && prefixCacheMode !== null ? { prefixCacheMode } : {}),
+      ...(autoRepoMap !== undefined && autoRepoMap !== null ? { autoRepoMap } : {}),
+      ...(initialRepoMap ? { repoMap: initialRepoMap } : {}),
       ...(strictContracts !== undefined && strictContracts !== null ? { strictContracts } : {}),
       ...(normalizedModelPolicy ? { modelPolicy: normalizedModelPolicy } : {}),
       ...(checkpointResume !== undefined && checkpointResume !== null ? { checkpointResume } : {}),
@@ -1011,6 +1034,7 @@ export class Engine extends EventEmitter {
       }
       const preparationRevision = task.revision;
       const attemptId = randomUUID();
+      const prepStartedAtMs = Date.now();
       let preparedWorkspace = null, preserveWorkspace = false;
       let preparedOverlayDir = null;
       let preparedPolyglotCache = null;
@@ -1047,12 +1071,19 @@ export class Engine extends EventEmitter {
           { id: 'checks', text: acceptance },
         ].filter(section => section.text);
         const sliceMode = task.contextSliceMode ?? team?.contextSliceMode ?? 'default';
+        const slicePrefixMode = task.prefixCacheMode ?? team?.prefixCacheMode ?? 'legacy';
+        const sharedPrefixSections = slicePrefixMode === 'stable-first' && team
+          ? [{
+              id: 'team-shared',
+              text: `\n\nTEAM SHARED CONTEXT\n${JSON.stringify({ teamId: team.id, name: team.name, goal: team.goal, workspaceMode: team.workspaceMode ?? 'isolated' })}\nEND TEAM SHARED CONTEXT\n`,
+            }]
+          : [];
         const optionalDocumentCapBytes = sliceMode === 'contract-first' && task.contract ? 512 : null;
         // The fixed materialization schema permits an exact budget preflight
         // before creating directories. Budget failures must not create a new
         // orphan workspace on every scheduler poll.
         const plannedManifest = sourceIds.length ? { version: 1, root: 'context-sources', sources: sourceIds.map(id => ({ ...registeredSources.find(source => source.id === id), path: `context-sources/${id}.txt` })) } : undefined;
-        const plannedPacket = context.buildPacket({ goal, requiredSections, sourceIds, budgetBytes: this.packetBudgetBytes, manifest: plannedManifest, optionalDocumentCapBytes });
+        const plannedPacket = context.buildPacket({ goal, requiredSections, sharedPrefixSections, prefixCacheMode: slicePrefixMode, sourceIds, budgetBytes: this.packetBudgetBytes, manifest: plannedManifest, optionalDocumentCapBytes });
 
         const accelConfig = normalizeWorktreeAcceleration(task.worktreeAcceleration ?? team?.worktreeAcceleration ?? null);
         const attemptShortId = attemptId.replace(/-/g, '').slice(0, 8);
@@ -1188,7 +1219,7 @@ export class Engine extends EventEmitter {
         const dependencyManifest = await this._materializeDependencies(dependencyContext, cwd);
         if (dependencyContext.snapshots.length) engineMaterializedDirs.push('dependencies');
         this._assertDependencyBindings(task, dependencyContext.versions);
-        const packet = contextManifest ? context.buildPacket({ goal, requiredSections, sourceIds, budgetBytes: this.packetBudgetBytes, manifest: contextManifest, optionalDocumentCapBytes }) : plannedPacket;
+        const packet = contextManifest ? context.buildPacket({ goal, requiredSections, sharedPrefixSections, prefixCacheMode: slicePrefixMode, sourceIds, budgetBytes: this.packetBudgetBytes, manifest: contextManifest, optionalDocumentCapBytes }) : plannedPacket;
 
         let execEnvBundle = null;
         if (accelerationStatus?.mode === 'ancestor-pool' && poolWorktreeParent) {
@@ -1319,6 +1350,15 @@ export class Engine extends EventEmitter {
             recovery: null,
             recoveryTerminal: null,
             nextRetryAt: null,
+            phaseTimings: {
+              queueMs: fresh.createdAt ? Math.max(0, prepStartedAtMs - Date.parse(fresh.createdAt)) : 0,
+              prepMs: Math.max(0, Date.now() - prepStartedAtMs),
+              turnMs: null,
+              verifyMs: null,
+            },
+            normalizedUsage: null,
+            eventLogStats: null,
+            watchdogAlerts: [],
             startedAt: now(),
             finishedAt: null,
             durationMs: null,
@@ -1803,7 +1843,45 @@ export class Engine extends EventEmitter {
     const { id, attemptId } = task;
     let durationTimer = null;
     let graceTimer = null;
+    let watchdogTimer = null;
     let durationTimedOut = false;
+    const turnStartedAtMs = Date.now();
+    const ioStats = { count: 0, syncWriteMs: 0, maxSyncWriteMs: 0 };
+    const watchdogAlerts = [];
+    const watchdog = createStallWatchdog({
+      idleThresholdMs: task.stallIdleThresholdMs ?? 120_000,
+      repeatErrorThreshold: 3,
+      maxTokenBurnWithoutWrite: 400_000,
+      startNowMs: turnStartedAtMs,
+    });
+    const recordWatchdogAlert = alert => {
+      if (!alert) return;
+      if (watchdogAlerts.length < 10) watchdogAlerts.push(alert);
+      try {
+        this.store?.event(id, { at: now(), type: 'stall-watchdog-alert', attemptId, ...alert });
+      } catch {}
+      try {
+        this.emit('watchdog-alert', { taskId: id, teamId: task.teamId ?? null, attemptId, ...alert });
+      } catch {}
+    };
+    const buildTelemetrySnapshot = () => ({
+      turnMs: Math.max(0, Date.now() - turnStartedAtMs),
+      queueMs: task.phaseTimings?.queueMs ?? 0,
+      prepMs: task.phaseTimings?.prepMs ?? 0,
+      ioStats: {
+        count: ioStats.count,
+        syncWriteMs: Math.round(ioStats.syncWriteMs * 1000) / 1000,
+        maxSyncWriteMs: Math.round(ioStats.maxSyncWriteMs * 1000) / 1000,
+      },
+      watchdogAlerts: [...watchdogAlerts],
+    });
+    watchdogTimer = setInterval(() => {
+      try {
+        if (this.closed || !this._current(id, attemptId)) return;
+        for (const alert of watchdog.check(Date.now())) recordWatchdogAlert(alert);
+      } catch {}
+    }, 30_000);
+    watchdogTimer.unref?.();
     try {
       const permission = this._current(id, attemptId);
       if (!permission) {
@@ -1873,22 +1951,35 @@ export class Engine extends EventEmitter {
           }
           if (appendAllowed) {
             const line = `${full}\n`;
+            const ioStartMs = performance.now();
             fs.appendFileSync(logFile, line);
             const afterStat = fs.lstatSync(logFile, { bigint: true });
             if (afterStat.size >= BigInt(maxHostLogBytes)) {
               fs.appendFileSync(logFile, `${JSON.stringify({ truncated: true, reason: 'host-events log capped at 32 MiB' })}\n`);
             }
+            const ioDtMs = performance.now() - ioStartMs;
+            ioStats.count += 1;
+            ioStats.syncWriteMs += ioDtMs;
+            if (ioDtMs > ioStats.maxSyncWriteMs) ioStats.maxSyncWriteMs = ioDtMs;
           }
+          try {
+            for (const alert of watchdog.onEvent(raw)) recordWatchdogAlert(alert);
+          } catch {}
           const parsed = summarizeHostEvent(raw);
-          if (raw?.method === 'thread/tokenUsage/updated' && current.teamId && this.budgetGuard) {
+          if (raw?.method === 'thread/tokenUsage/updated') {
             const u = raw.params?.tokenUsage ?? raw.params?.usage ?? raw.params;
-            const usageUpdate = this.budgetGuard.recordUsageSnapshot(current.teamId, attemptId, current.threadId, u);
-            if (usageUpdate?.justBreached) {
-              const t = this.store.team(current.teamId);
-              if (t && t.control !== 'cancel') {
-                t.control = 'pause';
-                this._saveTeam(t, 'budget-soft-limit-paused');
-                this._applyTeamIntent(t.id, false).catch(() => {});
+            try {
+              for (const alert of watchdog.onUsage(u)) recordWatchdogAlert(alert);
+            } catch {}
+            if (current.teamId && this.budgetGuard) {
+              const usageUpdate = this.budgetGuard.recordUsageSnapshot(current.teamId, attemptId, current.threadId, u);
+              if (usageUpdate?.justBreached) {
+                const t = this.store.team(current.teamId);
+                if (t && t.control !== 'cancel') {
+                  t.control = 'pause';
+                  this._saveTeam(t, 'budget-soft-limit-paused');
+                  this._applyTeamIntent(t.id, false).catch(() => {});
+                }
               }
             }
           }
@@ -1955,10 +2046,26 @@ export class Engine extends EventEmitter {
         result = await handle.completion;
       }
       current = this._current(id, attemptId); if (!current) return;
+      this.attemptTelemetry.set(attemptId, buildTelemetrySnapshot());
       await this._finish(current, result);
     } catch (error) {
       const current = this._current(id, attemptId); if (!current) return;
       this._inheritTeamControl(current);
+      const telemSnapshot = buildTelemetrySnapshot();
+      current.phaseTimings = { queueMs: telemSnapshot.queueMs, prepMs: telemSnapshot.prepMs, turnMs: telemSnapshot.turnMs, verifyMs: 0 };
+      current.eventLogStats = telemSnapshot.ioStats;
+      current.watchdogAlerts = telemSnapshot.watchdogAlerts;
+      if (current.attemptId) {
+        const ledger = Array.isArray(current.attemptTelemetryLedger) ? current.attemptTelemetryLedger.filter(e => e?.attemptId !== current.attemptId) : [];
+        ledger.push({
+          attemptId: current.attemptId,
+          attemptGeneration: current.attemptGeneration ?? 0,
+          outcome: error.executionNotStarted ? 'not-started' : 'error',
+          normalizedUsage: normalizeTokenUsage(current.usage ?? null),
+          durationMs: telemSnapshot.turnMs,
+        });
+        current.attemptTelemetryLedger = ledger.slice(-8);
+      }
       current.executionUnresolved = !error.executionNotStarted;
       current.completionStatus = error.executionNotStarted ? 'not-started' : null;
       if (current.state !== 'abandoned') {
@@ -1997,7 +2104,9 @@ export class Engine extends EventEmitter {
     } finally {
       clearTimeout(durationTimer);
       clearTimeout(graceTimer);
+      clearInterval(watchdogTimer);
       this.attemptExecutionEnvs.delete(attemptId);
+      this.attemptTelemetry.delete(attemptId);
       try { this._cleanupAttemptTempDirs(task); } catch {}
       if (this.handles.get(id)?.attemptId === attemptId) this.handles.delete(id);
       const afterTask = this.store ? this.store.get(id) : null;
@@ -2054,10 +2163,13 @@ export class Engine extends EventEmitter {
     task.error = task.runtimeError;
     let verificationError = null;
     let safeSealedCandidate = null;
+    const telem = this.attemptTelemetry.get(task.attemptId) ?? null;
+    let verifyMs = 0;
     if (task.state === 'abandoned') { /* Preserve business abandonment while recording runtime evidence. */ }
     else if (task.control === 'pause') task.state = task.executionUnresolved ? 'paused-unconfirmed' : 'paused';
     else if (task.control === 'cancel') task.state = task.executionUnresolved ? 'cancelled-unconfirmed' : 'cancelled';
     else if (result.status === 'completed') {
+      const verifyStartedAtMs = Date.now();
       try { task.verification = await this._verify(task); task.state = task.checks.length ? 'checked' : 'submitted'; }
       catch (error) {
         verificationError = error;
@@ -2066,10 +2178,20 @@ export class Engine extends EventEmitter {
         task.state = 'failed';
         task.error = redactSecretsInText(error.message);
       }
+      verifyMs = Math.max(0, Date.now() - verifyStartedAtMs);
     } else task.state = result.status === 'failed' ? 'failed' : 'unknown';
     const finishedAt = now();
     task.finishedAt = finishedAt;
     task.durationMs = task.startedAt ? Math.max(0, Date.parse(finishedAt) - Date.parse(task.startedAt)) : null;
+    task.normalizedUsage = normalizeTokenUsage(result.usage ?? null);
+    task.phaseTimings = {
+      queueMs: task.phaseTimings?.queueMs ?? telem?.queueMs ?? 0,
+      prepMs: task.phaseTimings?.prepMs ?? telem?.prepMs ?? 0,
+      turnMs: telem?.turnMs ?? task.durationMs ?? 0,
+      verifyMs,
+    };
+    task.eventLogStats = telem?.ioStats ?? task.eventLogStats ?? null;
+    task.watchdogAlerts = telem?.watchdogAlerts ?? task.watchdogAlerts ?? [];
     if (this.closed) return;
 
     let persistedCheckpoint = null;
@@ -2135,13 +2257,26 @@ export class Engine extends EventEmitter {
 
       const abandoned = current.state === 'abandoned';
       // Retain newer control/reconciliation metadata; only this bounded attempt generation may merge results.
-      for (const key of ['resultFile', 'resultSha256', 'summary', 'usage', 'completionStatus', 'executionUnresolved', 'runtimeError', 'error', 'verification', 'state', 'finishedAt', 'durationMs']) {
+      for (const key of ['resultFile', 'resultSha256', 'summary', 'usage', 'normalizedUsage', 'phaseTimings', 'eventLogStats', 'watchdogAlerts', 'completionStatus', 'executionUnresolved', 'runtimeError', 'error', 'verification', 'state', 'finishedAt', 'durationMs']) {
         current[key] = task[key];
       }
       const target = current;
       if (abandoned) target.state = 'abandoned';
       else if (target.control === 'pause') target.state = target.executionUnresolved ? 'paused-unconfirmed' : 'paused';
       else if (target.control === 'cancel') target.state = target.executionUnresolved ? 'cancelled-unconfirmed' : 'cancelled';
+      if (task.attemptId) {
+        const ledger = Array.isArray(target.attemptTelemetryLedger)
+          ? target.attemptTelemetryLedger.filter(e => e?.attemptId !== task.attemptId)
+          : [];
+        ledger.push({
+          attemptId: task.attemptId,
+          attemptGeneration: task.attemptGeneration ?? 0,
+          outcome: target.state,
+          normalizedUsage: task.normalizedUsage ?? normalizeTokenUsage(task.usage ?? null),
+          durationMs: task.durationMs ?? null,
+        });
+        target.attemptTelemetryLedger = ledger.slice(-8);
+      }
 
       if (['checked', 'submitted'].includes(target.state) && !target.executionUnresolved && result.status === 'completed' && !abandoned) {
         target.artifactDigest = computeArtifactDigest({
@@ -2870,6 +3005,33 @@ export class Engine extends EventEmitter {
       }
     }
     return this.get(task.id);
+  }
+  getTeamTelemetry(teamId) {
+    this._ready();
+    const team = this._team(teamId);
+    const rawTasks = this.store.teamTasks(teamId).map(t => ({ ...t, executionRole: resolveTaskRole(t, team) }));
+    return {
+      teamId,
+      coreVersion: CORE_VERSION,
+      prefixCacheMode: team.prefixCacheMode ?? 'legacy',
+      autoRepoMap: Boolean(team.autoRepoMap),
+      repoMap: team.repoMap ? { sha256: team.repoMap.sha256, bytes: team.repoMap.bytes, fileCount: team.repoMap.fileCount, entrypointCount: team.repoMap.entrypointCount, truncated: team.repoMap.truncated } : null,
+      ...summarizeTeamTelemetry({ team, tasks: rawTasks }),
+    };
+  }
+  getTeamRepoMap(teamId, { refresh = false, maxBytes = 4096 } = {}) {
+    this._ready();
+    const team = this._team(teamId);
+    if ((team.workspaceMode ?? 'isolated') !== 'git-worktree' || !team.repoPath) {
+      return { teamId, available: false, reason: 'git_worktree_required', repoMap: null };
+    }
+    if (!team.repoMap || refresh) {
+      const checkedRepo = validateGitRepoSync(team.repoPath, this.dataDir);
+      const repoMap = buildRepoMap({ repoPath: checkedRepo.repoPath, baseCommit: team.baseCommit ?? null, maxBytes });
+      team.repoMap = repoMap;
+      this._saveTeam(team, 'team-repo-map-updated');
+    }
+    return { teamId, available: true, repoMap: team.repoMap };
   }
   async close() {
     if (this.closed) return;

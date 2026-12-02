@@ -201,11 +201,13 @@ export class ContextStore {
     return { id, text, offset: start, nextOffset: end < data.length ? end : null, totalBytes: data.length, sha256: metadata.sha256 };
   }
 
-  buildPacket({ goal, sourceIds = [], budgetBytes = 16384, manifest, requiredSections = [], optionalDocumentCapBytes = null }) {
+  buildPacket({ goal, sourceIds = [], budgetBytes = 16384, manifest, requiredSections = [], sharedPrefixSections = [], prefixCacheMode = 'legacy', optionalDocumentCapBytes = null }) {
     string(goal, 'goal'); integer(budgetBytes, 'budgetBytes');
+    if (!['legacy', 'stable-first'].includes(prefixCacheMode)) throw new TypeError('prefixCacheMode must be "legacy" or "stable-first"');
     if(!Array.isArray(requiredSections))throw new TypeError('requiredSections must be an array');
+    if(!Array.isArray(sharedPrefixSections))throw new TypeError('sharedPrefixSections must be an array');
     const sectionIds=new Set();
-    for(const section of requiredSections){
+    for(const section of [...sharedPrefixSections, ...requiredSections]){
       string(section?.id,'required section id');string(section?.text,'required section text');
       if(!section.id||size(section.id)>64||sectionIds.has(section.id))throw new TypeError('Required section ids must be unique and contain 1 to 64 UTF-8 bytes');
       sectionIds.add(section.id);
@@ -220,17 +222,32 @@ export class ContextStore {
     });
     const reading = snapshotRefs ? `\nLOCAL ORIGINALS\nSOURCE.path is relative to this attempt's working directory. Use each SOURCE.readCommand exactly: the trusted Node reader returns UTF-8-safe JSON windows and verifies SOURCE.sha256. Default window 8192 bytes; maximum 16384. Continue using --offset <nextOffset>. For the ending, replace --offset 0 with --tail; retain --limit. Read relevant omitted windows before drawing conclusions; do not dump the whole document. Garbled output, missing emoji, or a blocked shell method is not a completed read: use the provided Node reader command instead. ${snapshotLimitations}\n` : '';
     const selections = sources.map(({ metadata, data }) => selectSource(data,metadata.critical?data.length:0,metadata.kind));
-    const header='MODE extractive; budgets are UTF-8 bytes. Only explicit critical flags guarantee verbatim preservation. Excerpts and omissions are not semantically complete.\nGOAL\n',footer='\nEND GOAL\n';
+    const formatHeader='MODE extractive; budgets are UTF-8 bytes. Only explicit critical flags guarantee verbatim preservation. Excerpts and omissions are not semantically complete.\n';
+    const goalHeader='GOAL\n',footer='\nEND GOAL\n';
+    const header=formatHeader+goalHeader;
     const sourceBlock=({metadata},index)=>{
       const {text,includedBytes,selection,windows}=selections[index];
       const status=includedBytes===metadata.bytes?'full':includedBytes?'excerpt':'omitted';
       return `\nSOURCE ${JSON.stringify({...metadata,status,includedBytes,omittedBytes:metadata.bytes-includedBytes,selection,windows})}\n${text}\nEND SOURCE ${metadata.id}\n`;
     };
+    const isSharedStaticSource = ({ metadata }) => metadata.kind === 'ruling' || metadata.kind === 'repo-map';
     const render = () => {
-      return `${header}${goal}${footer}${requiredSections.map(section=>section.text).join('')}${reading}${sources.map(sourceBlock).join('')}`;
+      const sharedText = sharedPrefixSections.map(section=>section.text).join('');
+      const reqText = requiredSections.map(section=>section.text).join('');
+      if (prefixCacheMode === 'stable-first') {
+        const staticPairs = sources
+          .map((s, idx) => ({ s, idx }))
+          .filter(({ s }) => isSharedStaticSource(s))
+          .sort((a, b) => String(a.s.metadata.id).localeCompare(String(b.s.metadata.id)));
+        const staticSources = staticPairs.map(({ s, idx }) => sourceBlock(s, idx)).join('');
+        const variableSources = sources.map((s, idx) => (!isSharedStaticSource(s) ? sourceBlock(s, idx) : '')).join('');
+        return `${formatHeader}${sharedText}${staticSources}${reading}\n${goalHeader}${goal}${footer}${reqText}${variableSources}`;
+      }
+      return `${header}${goal}${footer}${sharedText}${reqText}${reading}${sources.map(sourceBlock).join('')}`;
     };
     const requiredBytes=size(render()),breakdown=budgetBreakdown([
       {id:'packet-format',bytes:size(header+footer)},{id:'goal',bytes:size(goal)},{id:'reading-instructions',bytes:size(reading)},
+      ...sharedPrefixSections.map(section=>({id:`required:${section.id}`,bytes:size(section.text)})),
       ...requiredSections.map(section=>({id:`required:${section.id}`,bytes:size(section.text)})),
       ...sources.flatMap((source,index)=>[{id:`source-metadata:${source.metadata.id}`,bytes:size(sourceBlock(source,index))-(source.metadata.critical?source.data.length:0)},...(source.metadata.critical?[{id:`critical-source:${source.metadata.id}`,bytes:source.data.length}]:[])])
     ]);
@@ -262,6 +279,6 @@ export class ContextStore {
       const offset=ref.windows[0]?.offset===0?ref.windows[0].bytes:0,endOffset=ref.selection==='head-tail'&&ref.windows.at(-1)?.offset>0?ref.windows.at(-1).offset:ref.bytes;
       return {id:ref.id,omittedBytes:ref.bytes-ref.includedBytes,offset,nextOffset:offset,endOffset,reason:snapshotRefs?'UTF-8 byte budget; read the full local SOURCE.path and verify its SHA-256':'UTF-8 byte budget; original available through the host ContextStore.readSource API'};
     });
-    return { text, refs, omitted, bytes: size(text), budgetBytes, requiredBytes, budgetBreakdown:breakdown, mode: 'extractive', limitations: [...limitations,'Log excerpts favor the head (20%) and tail (80%) by UTF-8 bytes; important middle facts can be omitted and require paged reading.', ...(snapshotRefs ? [snapshotLimitations] : [])] };
+    return { text, refs, omitted, prefixCacheMode, bytes: size(text), budgetBytes, requiredBytes, budgetBreakdown:breakdown, mode: 'extractive', limitations: [...limitations,'Log excerpts favor the head (20%) and tail (80%) by UTF-8 bytes; important middle facts can be omitted and require paged reading.', ...(snapshotRefs ? [snapshotLimitations] : [])] };
   }
 }

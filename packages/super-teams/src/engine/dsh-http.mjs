@@ -372,6 +372,8 @@ export function createDshEngineRouter({
         }
         if (req.method === 'GET' && !parts[3]) return send(200, await engine.getTeam(teamId));
         if (req.method === 'GET' && parts[3] === 'graph' && parts.length === 4) return send(200, await engine.getTeamGraph(teamId));
+        if (req.method === 'GET' && parts[3] === 'telemetry' && parts.length === 4) return send(200, await engine.getTeamTelemetry(teamId));
+        if (req.method === 'GET' && parts[3] === 'repo-map' && parts.length === 4) { const rf = new URL(req.url, 'http://127.0.0.1').searchParams.get('refresh'); return send(200, await engine.getTeamRepoMap(teamId, { refresh: rf === '1' || rf === 'true' })); }
         if (req.method === 'POST' && parts[3] === 'accept-checked' && parts.length === 4) {
           return send(200, await engine.acceptAllChecked(teamId, { actor: input?.actor ?? 'dsh-workbench:user' }));
         }

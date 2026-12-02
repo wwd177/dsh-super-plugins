@@ -131,8 +131,45 @@ function countIndependentDomains(unitScopes, isOrdered = () => false) {
   return { independentCount, couplingRatio };
 }
 
+function computeLongestChainDepth(tasks = []) {
+  if (!Array.isArray(tasks) || tasks.length === 0) return 0;
+  const uidOf = (t, idx) => String(t?.id || t?.key || `__idx_${idx}`);
+  const refToUid = new Map();
+  const nodes = tasks.map((t, idx) => {
+    const uid = uidOf(t, idx);
+    refToUid.set(uid, uid);
+    if (t?.key) refToUid.set(String(t.key), uid);
+    if (t?.id) refToUid.set(String(t.id), uid);
+    return { uid, dependsOn: Array.isArray(t?.dependsOn) ? t.dependsOn.map(String) : [] };
+  });
+  const byUid = new Map(nodes.map(n => [n.uid, n]));
+  const memo = new Map();
+  const visiting = new Set();
+  const depth = uid => {
+    if (memo.has(uid)) return memo.get(uid);
+    if (visiting.has(uid)) return 1;
+    visiting.add(uid);
+    let maxParent = 0;
+    for (const ref of byUid.get(uid)?.dependsOn || []) {
+      const pUid = refToUid.get(ref);
+      if (pUid && pUid !== uid && byUid.has(pUid)) {
+        maxParent = Math.max(maxParent, depth(pUid));
+      }
+    }
+    visiting.delete(uid);
+    const val = maxParent + 1;
+    memo.set(uid, val);
+    return val;
+  };
+  let best = 0;
+  for (const n of nodes) best = Math.max(best, depth(n.uid));
+  return best;
+}
+
 /**
- * 基于工作单元、文件范围、契约切片和并发上限评估任务拓扑，返回可审计的推荐执行档位。
+ * 基于工作单元、文件范围、依赖链深度、契约切片和并发上限评估任务拓扑，返回可审计的推荐执行档位。
+ * - calibrationMode='default' 保持 v0.21 既有接口向后兼容；
+ * - calibrationMode='calibrated' 基于 Track B/C 实证校准（避免 7–8 文件小仓误拆多 Worker）。
  */
 export function assessTaskTopology({
   goal = '',
@@ -141,6 +178,8 @@ export function assessTaskTopology({
   tasks = [],
   estimatedContextBytes = 0,
   maxConcurrent = 2,
+  repoFileCount = null,
+  calibrationMode = 'default',
 } = {}) {
   const safeFiles = new Set();
   for (const f of Array.isArray(targetFiles) ? targetFiles : []) {
@@ -178,11 +217,13 @@ export function assessTaskTopology({
 
   const concreteFiles = [...safeFiles].filter(f => f !== '*');
   const fileCount = concreteFiles.length || safeFiles.size;
+  const effectiveRepoFiles = Number.isInteger(repoFileCount) && repoFileCount > 0 ? repoFileCount : fileCount;
   const unitCount = unitScopes.length;
   const ctxBytes = Number.isFinite(Number(estimatedContextBytes)) && Number(estimatedContextBytes) >= 0
     ? Math.trunc(Number(estimatedContextBytes))
     : Buffer.byteLength(String(goal || ''), 'utf8');
   const conc = Number.isInteger(maxConcurrent) && maxConcurrent >= 1 ? maxConcurrent : 2;
+  const longestChainDepth = Array.isArray(tasks) && tasks.length > 0 ? computeLongestChainDepth(tasks) : (fileCount > 0 ? 1 : 0);
 
   let independentDomains = 1;
   let couplingRatio = 1;
@@ -203,35 +244,63 @@ export function assessTaskTopology({
 
   const reasons = [];
   let recommendedMode;
+  let coordinationTaxRisk = 'low';
 
-  if (fileCount <= 2 && !hasContracts && ctxBytes < 24000) {
-    recommendedMode = 'direct-single';
-    reasons.push(`Small scope (${fileCount} file(s), ${ctxBytes} ctx bytes, no contracts); direct single-agent execution avoids coordination tax.`);
-  } else if (independentDomains >= 2 && (fileCount >= 4 || (hasContracts && unitCount >= 2))) {
-    if (conc >= 2) {
+  if (calibrationMode === 'calibrated') {
+    if (fileCount <= 8 && effectiveRepoFiles <= 10 && independentDomains <= 2 && ctxBytes < 32000 && unitCount <= 2) {
+      recommendedMode = 'direct-single';
+      coordinationTaxRisk = 'low';
+      reasons.push(`Calibrated small scope (targetFiles=${fileCount}, repoFiles=${effectiveRepoFiles}, domains=${independentDomains}); direct-single avoids Track B 2.3x coordination overhead.`);
+    } else if (independentDomains >= 3 && fileCount >= 10 && conc >= 3 && (hasContracts || longestChainDepth <= 3)) {
       recommendedMode = 'multi-worker-dag';
-      reasons.push(`Detected ${independentDomains} disjoint write domains across ${fileCount || unitCount} files/units with maxConcurrent=${conc}${hasContracts ? ' and explicit ContractSpec boundaries' : ''}; parallel DAG execution yields net advantage.`);
-    } else {
+      coordinationTaxRisk = 'controlled';
+      reasons.push(`Calibrated DAG break-even satisfied: ${independentDomains} disjoint domains, ${fileCount} target files, maxConcurrent=${conc}, chainDepth=${longestChainDepth}.`);
+    } else if (independentDomains >= 2 && fileCount >= 4 && conc >= 2) {
       recommendedMode = 'lean-pipeline';
-      reasons.push(`Detected ${independentDomains} disjoint domains, but maxConcurrent=${conc} prevents parallel speedup; downgraded to lean single-worktree pipeline.`);
+      coordinationTaxRisk = effectiveRepoFiles <= 10 ? 'high' : 'medium';
+      reasons.push(`Calibrated medium/small-repo safeguard (files=${fileCount}, repoFiles=${effectiveRepoFiles}, domains=${independentDomains}); lean 2-worker pipeline avoids over-sharding.`);
+    } else {
+      recommendedMode = 'direct-single';
+      coordinationTaxRisk = 'low';
+      reasons.push(`Insufficient independent parallelism (domains=${independentDomains}, conc=${conc}); direct-single minimizes wall time.`);
     }
   } else {
-    recommendedMode = 'lean-pipeline';
-    reasons.push(`Medium/coupled scope (files=${fileCount}, independentDomains=${independentDomains}, coupling=${couplingRatio}, ctxBytes=${ctxBytes}); lean write+verify pipeline balances safety without parallel merge tax.`);
+    if (fileCount <= 2 && !hasContracts && ctxBytes < 24000) {
+      recommendedMode = 'direct-single';
+      coordinationTaxRisk = 'low';
+      reasons.push(`Small scope (${fileCount} file(s), ${ctxBytes} ctx bytes, no contracts); direct single-agent execution avoids coordination tax.`);
+    } else if (independentDomains >= 2 && (fileCount >= 4 || (hasContracts && unitCount >= 2))) {
+      if (conc >= 2) {
+        recommendedMode = 'multi-worker-dag';
+        coordinationTaxRisk = effectiveRepoFiles <= 8 && fileCount <= 8 ? 'high' : 'controlled';
+        reasons.push(`Detected ${independentDomains} disjoint write domains across ${fileCount || unitCount} files/units with maxConcurrent=${conc}${hasContracts ? ' and explicit ContractSpec boundaries' : ''}; parallel DAG execution yields net advantage.`);
+      } else {
+        recommendedMode = 'lean-pipeline';
+        coordinationTaxRisk = 'medium';
+        reasons.push(`Detected ${independentDomains} disjoint domains, but maxConcurrent=${conc} prevents parallel speedup; downgraded to lean single-worktree pipeline.`);
+      }
+    } else {
+      recommendedMode = 'lean-pipeline';
+      coordinationTaxRisk = 'medium';
+      reasons.push(`Medium/coupled scope (files=${fileCount}, independentDomains=${independentDomains}, coupling=${couplingRatio}, ctxBytes=${ctxBytes}); lean write+verify pipeline balances safety without parallel merge tax.`);
+    }
   }
 
   return {
     recommendedMode,
-    coordinationTaxRisk: recommendedMode === 'direct-single' ? 'low' : recommendedMode === 'lean-pipeline' ? 'medium' : 'controlled',
+    coordinationTaxRisk,
     metrics: {
       fileCount,
+      repoFileCount: effectiveRepoFiles,
       unitCount,
       independentDomains,
+      longestChainDepth,
       couplingRatio,
       estimatedContextBytes: ctxBytes,
       maxConcurrent: conc,
       hasContracts,
       behavioralCheckTasks: behavioralCheckCount,
+      calibrationMode,
     },
     reasons,
   };

@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.23.0-dsh.1 (SuperAgent `1.28.0-dsh.1` / Super Teams `0.20.0-dsh.1` / Shared Core `0.22.0` / Installer Skill `1.7.0`)
+
+Completes Phase 3A multi-phase telemetry, bounded static repo mapping, planner convergence guardrails, pure-observational stall watchdog, and paired live-model validation:
+
+- **Shared Core `0.22.0` (`telemetry.mjs`, `repo-map.mjs`, `planner-guard.mjs`, `stall-watchdog.mjs`, `topology-router.mjs`, `action-registry.mjs`)**:
+  - Adds four-phase execution timing telemetry (`queueMs`, `prepMs`, `turnMs`, `verifyMs`), true DAG critical-path computation (`computeCriticalPathMs`), sync host-event write accounting (`eventLogStats.count` / `syncWriteMs` / `maxSyncWriteMs`), and null-safe token cache usage (`normalizeTokenUsage` returning `known: false / null` whenever usage fields are absent, never fabricating `0`).
+  - Adds bounded static repository mapping (`buildRepoMap`, `<= 4096B`, multi-package entrypoint coverage, symlink-safe boundary enforcement), planner fingerprinting/reservation gates (`planner-guard.mjs`), calibrated topology routing (`calibrationMode: 'calibrated'` alongside default-compatible `'default'`), and purely observational stall detection (`createStallWatchdog` + fail-closed `canAutoEscalateOnStall` rejecting `stopCertified !== true`).
+- **Engine, Schema Bundle & Runtime Exposure (`engine.mjs`, `context.mjs`, `definitions.mjs`, `runtime.mjs`, `dsh-http.mjs`, `dist/tool-schemas.mjs`)**:
+  - Wires `prefixCacheMode: 'legacy' | 'stable-first'` and `autoRepoMap` onto `createTeam`, records four-phase timings and `stall-watchdog-alert` events without auto-interruption, and exposes `engine_team(action='telemetry' | 'repo_map')` plus HTTP `GET /api/teams/:id/telemetry` & `/repo-map` while preserving the exact 8 top-level tools (`primaryToolSchemas`).
+- **Phase 3A Empirical Paired Validation (`docs/benchmarks/phase3a-prefix-cache-v0.23.0.md`, `docs/benchmarks/phase3a-planner-tb3-v0.23.0.md`)**:
+  - **Prefix Cache 10× (`gpt-6.2-sol`, 10 AB/BA isolated namespace pairs)** + DSH Headless Probe (`usage.known=false`, `skipped` on missing local key): `stable-first` lifted static prefix overlap from `170B (1.5%)` to `11,131B (97.7%)`, while fresh first-turn Worker-2 cache hit rate measured `22.0%` (`76,800 / 349,209`) vs `legacy` `22.7%` (`79,104 / 348,976`, `-0.70pp`, pair W/L/T `4/5/1`); failing pre-registered `>= +20pp` and `>= 5%` thresholds, default `prefixCacheMode` remains conservatively `'legacy'`.
+  - **`tb3` Planner 5× Paired Ablation (`tb3-queue-scheduler-dlq`, `gpt-6.2-sol`, `480s` cap)**: `legacy_planner` passed **5/5 (100.0%, `0` timeouts, mean Planner `323,968` tok / `149.6s`, mean total `1,538,940` tok / `355.8s`, mean final headroom `124.2s`)** vs `v0230_planner` **4/5 (80.0%, Pair 4 `planner_contract_failed`, `0` timeouts, mean Planner `375,585` tok / `191.1s`, mean total `1,360,550` tok / `351.2s`, mean final headroom `128.8s`, exact sign test `wins=0, losses=1, ties=4, p=1`)**; across the **4 mutually-completed pairs (`Pairs 1, 2, 3, 5`)**, `legacy_planner` averaged `1,566,141` total tok / `336,168` Planner / `358.8s` vs `v0230_planner` `1,636,174` total tok (`+4.5%`) / `404,967` Planner (`+20.5%`) / `393.5s` (`+9.7%`), confirming Pair 4 early abort caused the lower 5-pair total mean and validating retaining the default planner path.
+
 ## v0.22.0-dsh.1 (SuperAgent `1.27.0-dsh.1` / Super Teams `0.19.0-dsh.1` / Shared Core `0.21.0` / Installer Skill `1.6.0`)
 
 Completes Phase 2 reliability, transactional attempt fencing, safe checkpoint resumption, configurable cost-aware model routing, and Track C live-model single-variable ablation benchmarking:

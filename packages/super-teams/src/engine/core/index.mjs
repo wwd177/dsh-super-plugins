@@ -15,3 +15,7 @@ export * from './src/action-registry.mjs';
 export * from './src/attempt-fencing.mjs';
 export * from './src/model-routing.mjs';
 export * from './src/worktree-accel.mjs';
+export * from './src/telemetry.mjs';
+export * from './src/repo-map.mjs';
+export * from './src/planner-guard.mjs';
+export * from './src/stall-watchdog.mjs';

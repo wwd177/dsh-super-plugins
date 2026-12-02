@@ -1,16 +1,16 @@
 {
-  "coreVersion": "0.21.0",
-  "protocol": "superagent-delivery-v0.21",
-  "fileCount": 18,
-  "bundleSha256": "67e5e9b3c4bffeb7005f958364f28c2eadc99f827c98426c4f3433f2c14088c8",
+  "coreVersion": "0.22.0",
+  "protocol": "superagent-delivery-v0.22",
+  "fileCount": 22,
+  "bundleSha256": "d6a53a447cefd1b6c0b376fdcd45549aca6cfb2ca3411b59b03144f59b2e0917",
   "files": {
-    "index.mjs": "62c072c522ed9d3ea1476b6df4f5eb0f9c1d9c14085af8b4a31c7a8e691ff989",
-    "src/action-registry.mjs": "51ac5b2474b34746a637feed2310d93d1dbc393bf06034cdd47845fcf592bc5e",
+    "index.mjs": "7ddf865eadd1af7693833a888aef48d2764399eaa646ddf4723e63d2d2d320b4",
+    "src/action-registry.mjs": "abc1038c3adc493ebe7ea1e6440808e86e4cecbf851d59d04b583792f1c1421f",
     "src/attempt-fencing.mjs": "aef52610a4beb203743d54625668b4b4afd0652df35ecfe36c983e7ab3f24974",
     "src/bench-harness.mjs": "1fb9e3a787c533e2fb8ffdf757298cc1e9fed86a73edb1c6913f3a1b60710a23",
     "src/budget-guard.mjs": "cd9d0886bb2770103885a66d4c25c1f162139a5f8f32e19de48b5b27a4c73a6c",
     "src/contract-spec.mjs": "30919f8ea26ee72c8987f723715522f5437d4e268a665bd429d0798231583062",
-    "src/core-version.mjs": "2d0120639d46868208e29d928c72c21e89d7a020f83123de4453c98f7d954c1d",
+    "src/core-version.mjs": "b46cfbca4171a3737af91d7abec9bc531080e1bdb8cfc0ec1b12bb039e844406",
     "src/delivery-candidate.mjs": "6418c057887ddc4df74fdafcbee5501b76ce6ef1151fb1bffc0e7170352d2b65",
     "src/delivery-service.mjs": "69e0f088761de2e969ce67d81bd93acb4d75267973c57425596b23f5bce57bbf",
     "src/env-recipe.mjs": "400f3c32ecd17c9c2217766a039e1e5a28d6fb9363c7da5910ec6564e48579dd",
@@ -18,9 +18,13 @@
     "src/github-readonly.mjs": "7bc6689ce2fee693cf7fad73aa5d7689a31c5232ff0f5ba0fb29aad44c46c9a8",
     "src/goal-criteria.mjs": "e0a769201a8a54ce5dcf52c62fd707de6c37a7c5d108fdfd1251f16a70e0ff9d",
     "src/model-routing.mjs": "b117be65d1d8500f042a35f310e8bd84633b8ad584870294ef51b3e22aaa33ce",
+    "src/planner-guard.mjs": "81f21e576a5c1d0423b7842983bdea756d442b902709659d8b93c0e34b1a6a20",
     "src/process-isolation.mjs": "3cfbbb2c7b3f24d8dd0a559aca539f5e2d9fa48d4635ce1599058fa14336a8bd",
     "src/remote-delivery.mjs": "3947d7562b662ed3e7adecf804cda3b76ae90855b81f53cc8e50af66ce74e1b4",
-    "src/topology-router.mjs": "f61c66b196c40a75bbdba8349135dec4679b9d9c7bb0ad1beb7a74b16d4fa5a0",
+    "src/repo-map.mjs": "c312e957bc43957d8631af4b79ca1850c731c2aee4721ba0df41650bf13459a2",
+    "src/stall-watchdog.mjs": "be7f06da216dffeed1e62a7002d0bb149dd7c30072cf39861898e1fb0fbc1178",
+    "src/telemetry.mjs": "907eaadba39a86262745aea32fac35fe691ae7017d281535bf38b710915b0ed8",
+    "src/topology-router.mjs": "99990e0ee2fc90c2b5dc68dac734f03e4c80df525f9c978e80b8fc2ad0cc4381",
     "src/worktree-accel.mjs": "491fbb2e45d42e69fc5900f7287e6c807905d5d9a33ec8c3ba2d34df45fd43b2"
   }
 }
