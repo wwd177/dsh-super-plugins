@@ -13,6 +13,7 @@ import {
   readVerifiedGitPatch,
   removeAttemptWorktree,
   runTeamMerge,
+  storeGitPatch,
   treeContainsTopLevelPath,
   validateGitRepoSync,
 } from './git-worktree.mjs';
@@ -22,6 +23,22 @@ import { BudgetGuard, normalizeBudgetConfig } from './core/src/budget-guard.mjs'
 import { killProcessTree, redactSecretsInText } from './core/src/process-isolation.mjs';
 import { compileContractPacket, validateContractSpec, validateTeamContracts } from './core/src/contract-spec.mjs';
 import { assessTaskTopology } from './core/src/topology-router.mjs';
+import {
+  assertFencingMatch,
+  buildSafeCheckpointRecord,
+  classifyAttemptFailure,
+  computeArtifactDigest,
+  computeAttemptPreimageHash,
+  extractMinimalFailureDigest,
+  verifySafeCheckpointRecord,
+} from './core/src/attempt-fencing.mjs';
+import { normalizeModelPolicy, resolveTaskRole, selectModelForAttempt } from './core/src/model-routing.mjs';
+import {
+  buildPolyglotCacheEnv,
+  ensureNodeAncestorPool,
+  inspectNodeAccelerationEligibility,
+  prepareWorkspaceOverlayEnv,
+} from './core/src/worktree-accel.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
@@ -33,7 +50,7 @@ const MAX_AUTO_RECOVERY_TRIES = 12;
 const teamPreserved = new Set(['accepted', 'checked', 'submitted', 'failed', 'cancelled', 'abandoned']);
 const memberStatePriority = ['unknown', 'paused-unconfirmed', 'cancelled-unconfirmed', 'failed', 'running', 'dispatching', 'pausing', 'cancelling', 'submitted', 'checked', 'blocked', 'queued', 'paused', 'cancelled', 'accepted'];
 const countsOf = tasks => tasks.reduce((counts, task) => { counts[task.state] = (counts[task.state] ?? 0) + 1; return counts; }, {});
-const taskSummaryFields = ['id', 'title', 'teamId', 'memberId', 'sessionId', 'teamPauseOrigin', 'revision', 'state', 'blockReason', 'control', 'dependsOn', 'difficulty', 'priority', 'writeScopes', 'autoAccept', 'maxRetries', 'retryCount', 'nextRetryAt', 'workspaceMode', 'attemptStartCommit', 'revisionOfCandidateId', 'affectedTaskIds', 'cwd', 'threadId', 'turnId', 'attemptId', 'model', 'effort', 'modelReason', 'summary', 'error', 'runtimeError', 'completionStatus', 'executionUnresolved', 'reworkCount', 'reworkFeedback', 'startedAt', 'finishedAt', 'durationMs', 'usage', 'createdAt', 'updatedAt'];
+const taskSummaryFields = ['id', 'title', 'teamId', 'memberId', 'sessionId', 'teamPauseOrigin', 'revision', 'state', 'blockReason', 'control', 'dependsOn', 'difficulty', 'priority', 'writeScopes', 'autoAccept', 'maxRetries', 'retryCount', 'nextRetryAt', 'workspaceMode', 'attemptStartCommit', 'revisionOfCandidateId', 'affectedTaskIds', 'cwd', 'threadId', 'turnId', 'attemptId', 'attemptGeneration', 'attemptPreimageHash', 'artifactDigest', 'escalatableFailureCount', 'escalationCount', 'lastFailureCategory', 'model', 'effort', 'modelReason', 'modelRouting', 'executionRole', 'checkpointResume', 'retryOnVerificationFailure', 'worktreeAcceleration', 'accelerationStatus', 'summary', 'error', 'runtimeError', 'completionStatus', 'executionUnresolved', 'reworkCount', 'reworkFeedback', 'startedAt', 'finishedAt', 'durationMs', 'usage', 'createdAt', 'updatedAt'];
 const taskSummary = (task, liveActivity = null) => ({
   ...Object.fromEntries(taskSummaryFields.map(key => [key, task[key]])),
   ...(liveActivity ? { lastActivity: liveActivity } : {}),
@@ -85,7 +102,25 @@ function canonical(value) {
   return value;
 }
 
-function taskInput({ title, goal, dependsOn = [], sourceIds = [], difficulty = 'medium', checks = [], priority, writeScopes, autoAccept, maxRetries, revisionOfCandidateId, affectedTaskIds, contract, contextSliceMode }) {
+function normalizeWorktreeAcceleration(raw) {
+  if (raw === undefined || raw === null || raw === false) return null;
+  if (raw === true) return { enabled: true, ecosystems: [] };
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('worktreeAcceleration must be boolean or an object');
+  }
+  const enabled = raw.enabled !== false;
+  const ecosystems = Array.isArray(raw.ecosystems)
+    ? [...new Set(raw.ecosystems.map(e => String(e ?? '').trim().toLowerCase()).filter(Boolean))]
+    : [];
+  for (const eco of ecosystems) {
+    if (!['node', 'python', 'rust', 'go'].includes(eco)) {
+      throw new Error(`Unsupported worktreeAcceleration ecosystem: ${eco}`);
+    }
+  }
+  return enabled || ecosystems.length ? { enabled, ecosystems } : null;
+}
+
+function taskInput({ title, goal, dependsOn = [], sourceIds = [], difficulty = 'medium', checks = [], priority, writeScopes, autoAccept, maxRetries, revisionOfCandidateId, affectedTaskIds, contract, contextSliceMode, modelPolicy, executionRole, checkpointResume, retryOnVerificationFailure, worktreeAcceleration }) {
   if ([goal, title].some(value => typeof value !== 'string' || !value.trim())) throw new Error('requestId, title and goal are required');
   if (!['low', 'easy', 'medium', 'high', 'hard'].includes(difficulty)) throw new Error('Unsupported difficulty');
   if (!Array.isArray(dependsOn) || !Array.isArray(sourceIds) || !Array.isArray(checks)) throw new Error('Invalid task arrays');
@@ -128,6 +163,23 @@ function taskInput({ title, goal, dependsOn = [], sourceIds = [], difficulty = '
     if (!['default', 'contract-first'].includes(contextSliceMode)) throw new Error('contextSliceMode must be "default" or "contract-first"');
     input.contextSliceMode = contextSliceMode;
   }
+  if (modelPolicy !== undefined && modelPolicy !== null) {
+    input.modelPolicy = normalizeModelPolicy(modelPolicy);
+  }
+  if (executionRole !== undefined && executionRole !== null) {
+    if (!['planner', 'reviewer', 'integrator', 'worker'].includes(executionRole)) throw new Error('Unsupported executionRole');
+    input.executionRole = executionRole;
+  }
+  if (checkpointResume !== undefined && checkpointResume !== null) {
+    if (typeof checkpointResume !== 'boolean') throw new Error('checkpointResume must be boolean');
+    input.checkpointResume = checkpointResume;
+  }
+  if (retryOnVerificationFailure !== undefined && retryOnVerificationFailure !== null) {
+    if (typeof retryOnVerificationFailure !== 'boolean') throw new Error('retryOnVerificationFailure must be boolean');
+    input.retryOnVerificationFailure = retryOnVerificationFailure;
+  }
+  const normalizedAccel = normalizeWorktreeAcceleration(worktreeAcceleration);
+  if (normalizedAccel) input.worktreeAcceleration = normalizedAccel;
   if (contract !== undefined && contract !== null) {
     input.contract = validateContractSpec(contract, { writeScopes: input.writeScopes, checks: input.checks });
   }
@@ -156,7 +208,36 @@ function validateSources({ sourceIds, checks }, contextStore, { allowInlineScrip
   }
 }
 function newTask(input, team, id = randomUUID()) {
-  const task = { id, ...clone(input), ...(team?.workspaceMode === 'git-worktree' ? { workspaceMode: 'git-worktree' } : {}), revision: 0, state: 'queued', control: 'run', cwd: null, threadId: null, turnId: null, attemptId: null, model: null, effort: null, summary: null, verification: null, error: null, runtimeError: null, executionUnresolved: false, createdAt: now(), updatedAt: now() };
+  const task = {
+    id,
+    ...clone(input),
+    ...(team?.workspaceMode === 'git-worktree' ? { workspaceMode: 'git-worktree' } : {}),
+    revision: 0,
+    state: 'queued',
+    control: 'run',
+    cwd: null,
+    threadId: null,
+    turnId: null,
+    attemptId: null,
+    attemptGeneration: 0,
+    attemptPreimageHash: null,
+    artifactDigest: null,
+    escalatableFailureCount: 0,
+    escalationCount: 0,
+    lastFailureCategory: null,
+    lastRetryDigest: null,
+    lastSafeCheckpoint: null,
+    model: null,
+    effort: null,
+    modelRouting: null,
+    summary: null,
+    verification: null,
+    error: null,
+    runtimeError: null,
+    executionUnresolved: false,
+    createdAt: now(),
+    updatedAt: now(),
+  };
   if (team && team.control !== 'run') {
     task.control = team.control; task.state = team.control === 'pause' ? 'paused' : 'cancelled';
     if (team.control === 'pause') task.teamPauseOrigin = { teamId: team.id, priorControl: 'run' };
@@ -167,7 +248,7 @@ function teamPlan(tasks, members, globalContextStore = null, { strictContracts =
   if (!Array.isArray(tasks) || tasks.length > 24) throw new Error('Plan tasks must be an array of up to 24 tasks');
   const names = new Set(members.map(member => member.name));
   if (tasks.length && names.size !== members.length) throw new Error('Plan member names must be unique');
-  const allowed = new Set(['key', 'member', 'title', 'goal', 'dependsOn', 'difficulty', 'checks', 'priority', 'writeScopes', 'autoAccept', 'maxRetries', 'contract', 'contextSliceMode']);
+  const allowed = new Set(['key', 'member', 'title', 'goal', 'dependsOn', 'difficulty', 'checks', 'priority', 'writeScopes', 'autoAccept', 'maxRetries', 'contract', 'contextSliceMode', 'modelPolicy', 'executionRole', 'checkpointResume', 'retryOnVerificationFailure', 'worktreeAcceleration']);
   const dependencies = new Map();
   const plan = Array.from(tasks, entry => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry) || Object.keys(entry).some(key => !allowed.has(key))) throw new Error('Invalid plan task fields');
@@ -201,18 +282,20 @@ function teamPlan(tasks, members, globalContextStore = null, { strictContracts =
 }
 
 export class Engine extends EventEmitter {
-  constructor({ dataDir, adapter, contextStore, maxConcurrent = 2, packetBudgetBytes = 16384, resultBudgetBytes = 4096, retryBaseDelayMs = 1500, allowedRemoteRepos = null }) {
+  constructor({ dataDir, adapter, contextStore, maxConcurrent = 2, packetBudgetBytes = 16384, resultBudgetBytes = 4096, retryBaseDelayMs = 1500, allowedRemoteRepos = null, nodePoolPopulator = null }) {
     super();
     if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) throw new Error('maxConcurrent must be a positive integer');
     this.dataDir = path.resolve(dataDir); this.adapter = adapter; this.contextStore = contextStore;
     this.maxConcurrent = maxConcurrent; this.packetBudgetBytes = packetBudgetBytes; this.resultBudgetBytes = resultBudgetBytes;
     this.retryBaseDelayMs = retryBaseDelayMs;
+    this.nodePoolPopulator = typeof nodePoolPopulator === 'function' ? nodePoolPopulator : null;
     this.handles = new Map(); this.closed = false;
     this.recoveryInFlight = new Map();
     this.teamContexts = new Map();
     this.verifying = new Map();
     this.finishing = new Map();
     this.liveActivity = new Map();
+    this.attemptExecutionEnvs = new Map();
     this.budgetGuard = null;
     this.delivery = new DeliveryService({
       engine: this,
@@ -220,6 +303,23 @@ export class Engine extends EventEmitter {
       validateCheck,
       isBehavioralCheck,
       allowedRepos: allowedRemoteRepos,
+    });
+  }
+  registerNodePoolPopulator(fn) {
+    this.nodePoolPopulator = typeof fn === 'function' ? fn : null;
+  }
+  async provisionNodePool({ repoPath, pmName = null, pmVersion = 'unknown', populatePoolFn = null, readOnly = true } = {}) {
+    this._ready();
+    const elig = inspectNodeAccelerationEligibility(repoPath);
+    if (!elig.supported) return elig;
+    const poolKeyInfo = pmName ? { ...elig.poolKey, pmName, pmVersion } : elig.poolKey;
+    return ensureNodeAncestorPool({
+      dataDir: this.dataDir,
+      repoPath,
+      poolKeyInfo,
+      workspaces: elig.workspaces,
+      populatePoolFn: populatePoolFn ?? this.nodePoolPopulator,
+      readOnly,
     });
   }
   setMaxConcurrent(value) {
@@ -383,7 +483,7 @@ export class Engine extends EventEmitter {
       maxConcurrent: payload.maxConcurrent ?? payload.maxInFlight ?? this.maxConcurrent,
     });
   }
-  createTeam({ requestId, name, goal, members, tasks, sessionId, workspaceMode = 'isolated', repoPath, budget, allowedRemoteRepos, contextSliceMode, strictContracts }) {
+  createTeam({ requestId, name, goal, members, tasks, sessionId, workspaceMode = 'isolated', repoPath, budget, allowedRemoteRepos, contextSliceMode, strictContracts, modelPolicy, checkpointResume, retryOnVerificationFailure, worktreeAcceleration }) {
     this._ready();
     if ([requestId, name, goal].some(value => typeof value !== 'string' || !value.trim())) throw new Error('Team requestId, name and goal are required');
     if (name.length > 200 || goal.length > 16000) throw new Error('Team name or goal exceeds the supported length');
@@ -395,6 +495,14 @@ export class Engine extends EventEmitter {
     if (strictContracts !== undefined && strictContracts !== null && typeof strictContracts !== 'boolean') {
       throw new Error('strictContracts must be boolean');
     }
+    if (checkpointResume !== undefined && checkpointResume !== null && typeof checkpointResume !== 'boolean') {
+      throw new Error('checkpointResume must be boolean');
+    }
+    if (retryOnVerificationFailure !== undefined && retryOnVerificationFailure !== null && typeof retryOnVerificationFailure !== 'boolean') {
+      throw new Error('retryOnVerificationFailure must be boolean');
+    }
+    const normalizedModelPolicy = modelPolicy !== undefined && modelPolicy !== null ? normalizeModelPolicy(modelPolicy) : null;
+    const normalizedAccel = normalizeWorktreeAcceleration(worktreeAcceleration);
     let normalizedBudget = null;
     if (budget !== undefined && budget !== null) normalizedBudget = normalizeBudgetConfig(budget);
     let cleanAllowedRepos = null;
@@ -422,6 +530,10 @@ export class Engine extends EventEmitter {
       ...(cleanAllowedRepos ? { allowedRemoteRepos: cleanAllowedRepos } : {}),
       ...(contextSliceMode !== undefined && contextSliceMode !== null ? { contextSliceMode } : {}),
       ...(strictContracts !== undefined && strictContracts !== null ? { strictContracts } : {}),
+      ...(normalizedModelPolicy ? { modelPolicy: normalizedModelPolicy } : {}),
+      ...(checkpointResume !== undefined && checkpointResume !== null ? { checkpointResume } : {}),
+      ...(retryOnVerificationFailure !== undefined && retryOnVerificationFailure !== null ? { retryOnVerificationFailure } : {}),
+      ...(normalizedAccel ? { worktreeAcceleration: normalizedAccel } : {}),
     })));
     const prior = this.store.teamRequest(requestId);
     if (prior) {
@@ -438,6 +550,10 @@ export class Engine extends EventEmitter {
       ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
       ...(contextSliceMode !== undefined && contextSliceMode !== null ? { contextSliceMode } : {}),
       ...(strictContracts !== undefined && strictContracts !== null ? { strictContracts } : {}),
+      ...(normalizedModelPolicy ? { modelPolicy: normalizedModelPolicy } : {}),
+      ...(checkpointResume !== undefined && checkpointResume !== null ? { checkpointResume } : {}),
+      ...(retryOnVerificationFailure !== undefined && retryOnVerificationFailure !== null ? { retryOnVerificationFailure } : {}),
+      ...(normalizedAccel ? { worktreeAcceleration: normalizedAccel } : {}),
       members: input.members.map(member => ({ id: randomUUID(), ...member })),
       control: 'pause',
       revision: 1,
@@ -855,13 +971,35 @@ export class Engine extends EventEmitter {
         if (task.state !== 'blocked' || task.error !== error.message || task.blockReason !== blockReason) { task.state = 'blocked'; task.blockReason = blockReason; task.error = error.message; this._save(task, 'native-blocked'); }
         continue;
       }
-      const selection = this._chooseModel(models, task.difficulty);
+      const teamForRouting = team;
+      const effectivePolicy = task.modelPolicy ?? teamForRouting?.modelPolicy ?? null;
+      const taskRole = resolveTaskRole(task, teamForRouting);
+      const nextGeneration = (task.attemptGeneration ?? 0) + 1;
+      const selection = this._chooseModel(models, task.difficulty, {
+        attemptGeneration: nextGeneration,
+        escalatableFailureCount: task.escalatableFailureCount ?? 0,
+        escalationCount: task.escalationCount ?? 0,
+        taskId: task.id,
+        role: taskRole,
+        policy: effectivePolicy,
+        budgetLedger: task.teamId && this.budgetGuard ? this.budgetGuard.getLedger(task.teamId) : null,
+      });
       if (!selection) { if (task.error !== 'No usable model and reasoning effort returned by adapter.models' || task.blockReason !== 'preflight') { task.state = 'blocked'; task.blockReason = 'preflight'; task.error = 'No usable model and reasoning effort returned by adapter.models'; this._save(task, 'model-blocked'); } continue; }
-      const reserveBlock = task.teamId && this.budgetGuard ? this.budgetGuard.peekReserveBlock(task.teamId) : null;
+      const reserveBlock = task.teamId && this.budgetGuard
+        ? this.budgetGuard.peekReserveBlock(task.teamId, {
+            isEscalation: Boolean(selection.modelRouting?.escalated),
+            taskId: task.id,
+            maxTaskEscalations: effectivePolicy?.maxEscalations ?? null,
+          })
+        : null;
       if (reserveBlock?.blocked) {
         if (reserveBlock.code === 'BUDGET_EXCEEDED_CONCURRENCY') continue;
         try {
-          this.budgetGuard.reserveAttempt(task.teamId, randomUUID());
+          this.budgetGuard.reserveAttempt(task.teamId, randomUUID(), {
+            taskId: task.id,
+            isEscalation: Boolean(selection.modelRouting?.escalated),
+            maxTaskEscalations: effectivePolicy?.maxEscalations ?? null,
+          });
         } catch (error) {
           const cur = this.store.get(task.id);
           if (cur && (cur.state !== 'blocked' || cur.error !== error.message || cur.blockReason !== 'budget')) {
@@ -872,7 +1010,10 @@ export class Engine extends EventEmitter {
         }
       }
       const preparationRevision = task.revision;
+      const attemptId = randomUUID();
       let preparedWorkspace = null, preserveWorkspace = false;
+      let preparedOverlayDir = null;
+      let preparedPolyglotCache = null;
       try {
         const dependencyContext = await this._dependencyContext(task);
         if (this.closed || this.store.get(task.id)?.revision !== preparationRevision || !this._mayRun(this.store.get(task.id))) continue;
@@ -893,11 +1034,15 @@ export class Engine extends EventEmitter {
         const priorFailureBlock = priorFailureItems.length ? `\nPrior verification failures to fix:\n${bounded(priorFailureItems.join('\n'), 1200).text}` : '';
         const safeReworkFeedback = task.reworkFeedback ? redactSecretsInText(task.reworkFeedback) : '';
         const reworkSection = safeReworkFeedback ? `\n\nREWORK FEEDBACK FROM REVIEWER (Revision #${task.reworkCount ?? 1})\nAddress every item below carefully in this new attempt workspace:\n${safeReworkFeedback}${priorFailureBlock}\nEND REWORK FEEDBACK\n` : '';
+        const retryDigestSection = task.lastRetryDigest
+          ? `\n\nPRIOR ATTEMPT FAILURE DIGEST\nFix these failing checks cleanly before finishing:\n${redactSecretsInText(task.lastRetryDigest)}\nEND PRIOR ATTEMPT FAILURE DIGEST\n`
+          : '';
         const requiredSections = [
           { id: 'team', text: assignment },
           { id: 'write-scopes', text: scopeSection },
           ...(task.contract ? [{ id: 'contract', text: compileContractPacket(task.contract, { checks: task.checks }) }] : []),
           ...dependencyContext.sections,
+          { id: 'retry-digest', text: retryDigestSection },
           { id: 'rework', text: reworkSection },
           { id: 'checks', text: acceptance },
         ].filter(section => section.text);
@@ -908,12 +1053,66 @@ export class Engine extends EventEmitter {
         // orphan workspace on every scheduler poll.
         const plannedManifest = sourceIds.length ? { version: 1, root: 'context-sources', sources: sourceIds.map(id => ({ ...registeredSources.find(source => source.id === id), path: `context-sources/${id}.txt` })) } : undefined;
         const plannedPacket = context.buildPacket({ goal, requiredSections, sourceIds, budgetBytes: this.packetBudgetBytes, manifest: plannedManifest, optionalDocumentCapBytes });
-        const attemptId = randomUUID();
-        const relative = path.join('workspaces', task.id, attemptId);
-        const cwd = path.join(this.dataDir, relative);
+
+        const accelConfig = normalizeWorktreeAcceleration(task.worktreeAcceleration ?? team?.worktreeAcceleration ?? null);
+        const attemptShortId = attemptId.replace(/-/g, '').slice(0, 8);
+        let accelerationStatus = null;
+        let relative = path.join('workspaces', task.id, attemptId);
+        let cwd = path.join(this.dataDir, relative);
+        let poolWorktreeParent = null;
+
+        if (isWorktree && accelConfig?.enabled) {
+          const elig = inspectNodeAccelerationEligibility(team.repoPath);
+          if (!elig.supported) {
+            accelerationStatus = {
+              mode: 'fallback',
+              accelerationUnsupportedReason: elig.accelerationUnsupportedReason,
+              polyglotEcosystems: accelConfig.ecosystems,
+            };
+          } else {
+            try {
+              const pool = await ensureNodeAncestorPool({
+                dataDir: this.dataDir,
+                repoPath: team.repoPath,
+                poolKeyInfo: elig.poolKey,
+                workspaces: elig.workspaces,
+                populatePoolFn: this.nodePoolPopulator,
+              });
+              poolWorktreeParent = pool.poolDir;
+              cwd = path.join(pool.poolDir, `w-${attemptShortId}`);
+              relative = path.relative(this.dataDir, cwd);
+              accelerationStatus = {
+                mode: 'ancestor-pool',
+                poolDir: pool.poolDir,
+                poolHash: pool.poolHash,
+                workspaces: elig.workspaces,
+                polyglotEcosystems: accelConfig.ecosystems,
+              };
+            } catch (poolErr) {
+              if (poolErr.code === 'POOL_NOT_PROVISIONED') {
+                accelerationStatus = {
+                  mode: 'fallback',
+                  accelerationUnsupportedReason: 'POOL_NOT_PROVISIONED',
+                  polyglotEcosystems: accelConfig.ecosystems,
+                };
+              } else {
+                throw poolErr;
+              }
+            }
+          }
+        } else if (accelConfig?.ecosystems?.length) {
+          accelerationStatus = {
+            mode: 'polyglot-cache-only',
+            polyglotEcosystems: accelConfig.ecosystems,
+          };
+        }
+
         let attemptStartCommit = null;
         let appliedGitDependencies = null;
+        let appliedCheckpointId = null;
+        let checkpointDiscardedReason = null;
         const engineMaterializedDirs = [];
+        const allowedWorktreeDirs = [path.join(this.dataDir, 'workspaces'), path.join(this.dataDir, 'wt-pools')];
         // Reject a replaced ancestor before creating an attempt directory.
         let current = this.dataDir;
         const segments = relative.split(path.sep);
@@ -934,15 +1133,40 @@ export class Engine extends EventEmitter {
                 const gitDeps = this._collectTransitiveGitDependencies(task);
                 depPatches = gitDeps.dependencyPatches;
               }
+              const checkpointEnabled = Boolean(task.checkpointResume ?? team?.checkpointResume ?? false);
+              const checkpointResolver = checkpointEnabled && task.lastSafeCheckpoint
+                ? ({ attemptStartCommit: resolvedStart }) => {
+                    const cp = task.lastSafeCheckpoint;
+                    const cpCheck = verifySafeCheckpointRecord(cp, {
+                      taskId: task.id,
+                      baseCommit: resolvedStart,
+                      writeScopes: task.writeScopes ?? null,
+                    });
+                    if (!cpCheck.valid) return { discardedReason: cpCheck.reason };
+                    const patchBytes = readVerifiedGitPatch({
+                      dataDir: this.dataDir,
+                      patchFile: cp.patchFile,
+                      patchSha256: cp.patchSha256,
+                    });
+                    return {
+                      checkpointId: cp.checkpointId,
+                      patchBytes,
+                      expectedCandidateTree: cp.candidateTree,
+                    };
+                  }
+                : null;
               const wt = await prepareAttemptWorktree({
                 repoPath: team.repoPath,
                 baseCommit: wtBaseCommit,
                 cwd,
                 dependencyPatches: depPatches,
-                allowedBaseDir: path.join(this.dataDir, 'workspaces'),
+                checkpointResolver,
+                allowedBaseDir: allowedWorktreeDirs,
               });
               attemptStartCommit = wt.attemptStartCommit;
               appliedGitDependencies = wt.appliedDependencies;
+              if (wt.checkpointApplied) appliedCheckpointId = wt.checkpointId;
+              if (wt.checkpointDiscardedReason) checkpointDiscardedReason = wt.checkpointDiscardedReason;
               preparedWorkspace = { cwd, relative, isWorktree: true, repoPath: team.repoPath };
             } else {
               fs.mkdirSync(current);
@@ -965,54 +1189,174 @@ export class Engine extends EventEmitter {
         if (dependencyContext.snapshots.length) engineMaterializedDirs.push('dependencies');
         this._assertDependencyBindings(task, dependencyContext.versions);
         const packet = contextManifest ? context.buildPacket({ goal, requiredSections, sourceIds, budgetBytes: this.packetBudgetBytes, manifest: contextManifest, optionalDocumentCapBytes }) : plannedPacket;
-        let budgetReservation = null;
-        if (task.teamId && this.budgetGuard) {
-          budgetReservation = this.budgetGuard.reserveAttempt(task.teamId, attemptId);
+
+        let execEnvBundle = null;
+        if (accelerationStatus?.mode === 'ancestor-pool' && poolWorktreeParent) {
+          preparedOverlayDir = path.join(poolWorktreeParent, `e-${attemptShortId}`);
+          const overlay = prepareWorkspaceOverlayEnv({
+            poolDir: poolWorktreeParent,
+            targetRootDir: cwd,
+            overlayDir: preparedOverlayDir,
+            workspaces: accelerationStatus.workspaces ?? [],
+          });
+          accelerationStatus.overlayDir = preparedOverlayDir;
+          execEnvBundle = { extraEnv: { ...overlay.extraEnv }, prependPathDirs: [...overlay.prependPathDirs] };
         }
-        task = this.store.get(task.id);
-        const latestTeam = task?.teamId ? this.store.team(task.teamId) : null;
-        const latestEffectiveSid = task ? (cleanSessionId(task.sessionId) ?? cleanSessionId(latestTeam?.sessionId)) : null;
-        const teamBindingIntact = !task?.teamId || (latestTeam && latestTeam.revision === preparationTeamRevision && latestEffectiveSid === effectiveSessionId);
+        if (accelerationStatus?.polyglotEcosystems?.length) {
+          preparedPolyglotCache = buildPolyglotCacheEnv({
+            dataDir: this.dataDir,
+            attemptShortId: `w-${attemptShortId}`,
+            ecosystems: accelerationStatus.polyglotEcosystems,
+          });
+          accelerationStatus.attemptCacheDir = preparedPolyglotCache.attemptCacheDir;
+          execEnvBundle = {
+            extraEnv: { ...(execEnvBundle?.extraEnv ?? {}), ...(preparedPolyglotCache.env ?? {}) },
+            prependPathDirs: execEnvBundle?.prependPathDirs ?? [],
+          };
+        }
+
         let sessionStillReady = true;
         let sessionErr = null;
-        if (teamBindingIntact && typeof this.adapter.preflightSession === 'function') {
+        if (typeof this.adapter.preflightSession === 'function') {
           try { this.adapter.preflightSession(effectiveSessionId); }
           catch (err) { sessionStillReady = false; sessionErr = err; }
         }
-        if (this.closed || !task || task.revision !== preparationRevision || !teamBindingIntact || !sessionStillReady || !this._mayRun(task) || !['queued', 'blocked'].includes(task.state)) {
-          if (budgetReservation?.enforced) this.budgetGuard.releaseAttempt(task?.teamId ?? candidate.teamId, attemptId);
-          if (!this.closed && !sessionStillReady && task && task.revision === preparationRevision && teamBindingIntact && !task.executionUnresolved && this._mayRun(task) && ['queued', 'blocked'].includes(task.state)) {
-            const blockReason = sessionErr?.blockReason ?? 'session-unavailable';
-            const blockCode = sessionErr?.code ?? 'SESSION_UNAVAILABLE';
-            const errMsg = sessionErr?.message ?? 'Session unavailable';
-            if (task.state !== 'blocked' || task.blockReason !== blockReason || task.error !== errMsg || task.blockCode !== blockCode) {
-              task.state = 'blocked';
-              task.blockReason = blockReason;
-              task.blockCode = blockCode;
-              task.error = errMsg;
-              task.runtimeError = null;
-              this._save(task, 'session-blocked');
+
+        const claimed = this.store.transaction(() => {
+          const fresh = this.store.get(task.id);
+          const latestTeam = fresh?.teamId ? this.store.team(fresh.teamId) : null;
+          const latestEffectiveSid = fresh ? (cleanSessionId(fresh.sessionId) ?? cleanSessionId(latestTeam?.sessionId)) : null;
+          const teamBindingIntact = !fresh?.teamId || (latestTeam && latestTeam.revision === preparationTeamRevision && latestEffectiveSid === effectiveSessionId);
+          if (this.closed || !fresh || fresh.revision !== preparationRevision || fresh.executionUnresolved || !teamBindingIntact || !sessionStillReady || !this._mayRun(fresh) || !['queued', 'blocked'].includes(fresh.state)) {
+            if (!this.closed && !sessionStillReady && fresh && fresh.revision === preparationRevision && teamBindingIntact && !fresh.executionUnresolved && this._mayRun(fresh) && ['queued', 'blocked'].includes(fresh.state)) {
+              const blockReason = sessionErr?.blockReason ?? 'session-unavailable';
+              const blockCode = sessionErr?.code ?? 'SESSION_UNAVAILABLE';
+              const errMsg = sessionErr?.message ?? 'Session unavailable';
+              if (fresh.state !== 'blocked' || fresh.blockReason !== blockReason || fresh.error !== errMsg || fresh.blockCode !== blockCode) {
+                fresh.state = 'blocked';
+                fresh.blockReason = blockReason;
+                fresh.blockCode = blockCode;
+                fresh.error = errMsg;
+                fresh.runtimeError = null;
+                return { ok: false, change: this._writeChange(fresh, 'session-blocked') };
+              }
+            }
+            return { ok: false };
+          }
+          const txTeam = fresh.teamId ? latestTeam : null;
+          const txPolicy = fresh.modelPolicy ?? txTeam?.modelPolicy ?? null;
+          const txRole = resolveTaskRole(fresh, txTeam);
+          const claimedGen = (fresh.attemptGeneration ?? 0) + 1;
+          const txSelection = this._chooseModel(models, fresh.difficulty, {
+            attemptGeneration: claimedGen,
+            escalatableFailureCount: fresh.escalatableFailureCount ?? 0,
+            escalationCount: fresh.escalationCount ?? 0,
+            taskId: fresh.id,
+            role: txRole,
+            policy: txPolicy,
+            budgetLedger: fresh.teamId && this.budgetGuard ? this.budgetGuard.getLedger(fresh.teamId) : null,
+          }) ?? selection;
+          const escalatedNow = Boolean(txSelection.modelRouting?.escalated);
+          let reservation = null;
+          if (fresh.teamId && this.budgetGuard) {
+            reservation = this.budgetGuard.reserveAttemptInTx(fresh.teamId, attemptId, {
+              taskId: fresh.id,
+              isEscalation: escalatedNow,
+              maxTaskEscalations: txPolicy?.maxEscalations ?? null,
+              returnBlock: true,
+            });
+            if (reservation?.blockedError) {
+              const bErr = reservation.blockedError;
+              if (bErr.code === 'BUDGET_EXCEEDED_CONCURRENCY') return { ok: false };
+              if (fresh.state !== 'blocked' || fresh.error !== bErr.message || fresh.blockReason !== 'budget') {
+                fresh.state = 'blocked';
+                fresh.blockReason = 'budget';
+                fresh.error = bErr.message;
+                return { ok: false, change: this._writeChange(fresh, 'budget-blocked') };
+              }
+              return { ok: false };
             }
           }
-          continue;
-        }
-        Object.assign(task, { state: 'dispatching', attemptId, cwd, ...(isWorktree ? { workspaceMode: 'git-worktree', attemptStartCommit, appliedGitDependencies, engineMaterializedDirs } : {}), dispatchedSessionId: effectiveSessionId, expectedTeamRevision: preparationTeamRevision, threadId: null, turnId: null, ...selection, dependencyVersions: dependencyContext.versions, dependencyManifest, contextManifest, packetBytes: packet.bytes, packetRequiredBytes: packet.requiredBytes, budgetBreakdown: packet.budgetBreakdown, budgetDetails: null, error: null, runtimeError: null, executionUnresolved: true, verification: null, summary: null, resultFile: null, resultSha256: null, completionStatus: null, recovery: null, recoveryTerminal: null, nextRetryAt: null, startedAt: now(), finishedAt: null, durationMs: null });
-        if (native) Object.assign(task, { executionKind: 'native', nativeBindingId: native.binding.id, nativeBindingRevision: native.binding.revision,
-          nativeThreadId: native.binding.threadId, nativeHostId: native.binding.hostId ?? 'local', nativeOriginThreadId: native.binding.originThreadId,
-          nativeMarker: `[SUPERAGENT_NATIVE_TASK:${task.id}:${attemptId}]`, nativeAfterCursor: native.snapshot.cursor ?? null,
-          threadId: native.binding.threadId, modelReason: selection.modelReason + '; requested native settings only, effective chat configuration unverified' });
-        // Preserve the workspace once persistence is attempted: a failed return
-        // cannot prove that no dispatch intent was committed.
+          const preimageHash = computeAttemptPreimageHash({
+            taskId: fresh.id,
+            baseCommit: isWorktree ? team.baseCommit : null,
+            attemptStartCommit,
+            dependencyVersions: dependencyContext.versions,
+            checkpointId: appliedCheckpointId,
+          });
+          Object.assign(fresh, {
+            state: 'dispatching',
+            attemptId,
+            attemptGeneration: claimedGen,
+            attemptPreimageHash: preimageHash,
+            artifactDigest: null,
+            cwd,
+            ...(isWorktree ? { workspaceMode: 'git-worktree', attemptStartCommit, appliedGitDependencies, engineMaterializedDirs } : {}),
+            ...(accelerationStatus ? { accelerationStatus } : {}),
+            appliedCheckpointId,
+            checkpointDiscardedReason,
+            dispatchedSessionId: effectiveSessionId,
+            expectedTeamRevision: preparationTeamRevision,
+            threadId: null,
+            turnId: null,
+            ...txSelection,
+            escalationCount: (fresh.escalationCount ?? 0) + (escalatedNow ? 1 : 0),
+            dependencyVersions: dependencyContext.versions,
+            dependencyManifest,
+            contextManifest,
+            packetBytes: packet.bytes,
+            packetRequiredBytes: packet.requiredBytes,
+            budgetBreakdown: packet.budgetBreakdown,
+            budgetDetails: null,
+            error: null,
+            runtimeError: null,
+            executionUnresolved: true,
+            verification: null,
+            summary: null,
+            resultFile: null,
+            resultSha256: null,
+            completionStatus: null,
+            recovery: null,
+            recoveryTerminal: null,
+            nextRetryAt: null,
+            startedAt: now(),
+            finishedAt: null,
+            durationMs: null,
+          });
+          if (native) {
+            Object.assign(fresh, {
+              executionKind: 'native',
+              nativeBindingId: native.binding.id,
+              nativeBindingRevision: native.binding.revision,
+              nativeThreadId: native.binding.threadId,
+              nativeHostId: native.binding.hostId ?? 'local',
+              nativeOriginThreadId: native.binding.originThreadId,
+              nativeMarker: `[SUPERAGENT_NATIVE_TASK:${fresh.id}:${attemptId}]`,
+              nativeAfterCursor: native.snapshot.cursor ?? null,
+              threadId: native.binding.threadId,
+              modelReason: txSelection.modelReason + '; requested native settings only, effective chat configuration unverified',
+            });
+          }
+          const change = this._writeChange(fresh, 'dispatch-intent', {
+            attemptGeneration: claimedGen,
+            preimageHash,
+            escalated: escalatedNow,
+            ...(appliedCheckpointId ? { appliedCheckpointId } : {}),
+            ...(checkpointDiscardedReason ? { checkpointDiscardedReason } : {}),
+            packetBytes: packet.bytes,
+            sourceIds,
+          });
+          return { ok: true, task: clone(fresh), change, reservation };
+        });
+
+        if (claimed.change) this.emit('change', claimed.change);
+        if (!claimed.ok) continue;
         preserveWorkspace = true;
-        try {
-          this._save(task, 'dispatch-intent', { packetBytes: packet.bytes, sourceIds });
-        } catch (saveErr) {
-          if (budgetReservation?.enforced) this.budgetGuard.releaseAttempt(task.teamId, attemptId);
-          throw saveErr;
-        }
+        if (execEnvBundle) this.attemptExecutionEnvs.set(attemptId, execEnvBundle);
+        task = claimed.task;
         if (candScopes) activeScopeHolders.push(task);
         // This call immediately invokes adapter.start; no awaited gap after permission.
-        this._dispatch(task, packet.text, budgetReservation);
+        this._dispatch(task, packet.text, claimed.reservation);
       } catch (error) {
         if (this.closed || this.store.get(task.id)?.revision !== preparationRevision) continue;
         task = this.store.get(task.id);
@@ -1032,10 +1376,19 @@ export class Engine extends EventEmitter {
           this._save(task, blockEventType);
         }
       } finally {
+        if (!preserveWorkspace) {
+          this.attemptExecutionEnvs.delete(attemptId);
+          if (preparedOverlayDir && fs.existsSync(preparedOverlayDir)) {
+            try { fs.rmSync(preparedOverlayDir, { recursive: true, force: true }); } catch {}
+          }
+          if (preparedPolyglotCache?.attemptCacheDir && fs.existsSync(preparedPolyglotCache.attemptCacheDir)) {
+            try { fs.rmSync(preparedPolyglotCache.attemptCacheDir, { recursive: true, force: true }); } catch {}
+          }
+        }
         if (preparedWorkspace && !preserveWorkspace && fs.existsSync(preparedWorkspace.cwd)) {
           try {
             if (preparedWorkspace.isWorktree) {
-              await removeAttemptWorktree({ repoPath: preparedWorkspace.repoPath, cwd: preparedWorkspace.cwd, allowedBaseDir: path.join(this.dataDir, 'workspaces') });
+              await removeAttemptWorktree({ repoPath: preparedWorkspace.repoPath, cwd: preparedWorkspace.cwd, allowedBaseDir: [path.join(this.dataDir, 'workspaces'), path.join(this.dataDir, 'wt-pools')] });
             } else {
               const expected = path.resolve(this.dataDir, preparedWorkspace.relative);
               if (expected !== preparedWorkspace.cwd || path.relative(this.dataDir, expected) !== preparedWorkspace.relative) throw new Error('Unsafe prepared workspace cleanup path');
@@ -1055,16 +1408,8 @@ export class Engine extends EventEmitter {
       }
     }
   }
-  _chooseModel(models, difficulty) {
-    const usable = (Array.isArray(models) ? models : []).filter(model => typeof model.model === 'string' && model.model && Array.isArray(model.supportedReasoningEfforts) && model.supportedReasoningEfforts.length);
-    if (!usable.length) return null;
-    const ranked = [...usable].sort((a, b) => Number(b.isDefault ?? false) - Number(a.isDefault ?? false));
-    const light = ranked.find(model => /(?:^|[-_. /])(?:flash|lite|mini|nano|luna)(?:$|[-_. /])/i.test(model.model));
-    const model = ['low', 'easy'].includes(difficulty) && light ? light : ranked[0];
-    const efforts = model.supportedReasoningEfforts.map(item => typeof item === 'string' ? item : item.reasoningEffort).filter(Boolean);
-    const preferences = ['low', 'easy'].includes(difficulty) ? ['low', 'minimal', 'medium', 'high', 'default'] : ['high', 'hard'].includes(difficulty) ? ['high', 'xhigh', 'medium', 'low', 'default'] : ['medium', 'low', 'high', 'minimal', 'default'];
-    const effort = preferences.find(value => efforts.includes(value)) ?? efforts[0];
-    return effort ? { model: model.model, effort, modelReason: model === light && ['low', 'easy'].includes(difficulty) ? 'Low difficulty: lightweight model explicitly present in host model list; supported effort selected' : 'Host default/first usable model; difficulty selects a supported reasoning effort' } : null;
+  _chooseModel(models, difficulty, opts = {}) {
+    return selectModelForAttempt({ models, difficulty, ...opts });
   }
   _topoSortTasks(tasks, { includeRevisionEdges = false } = {}) {
     const byId = new Map(tasks.map(t => [t.id, t]));
@@ -1477,7 +1822,8 @@ export class Engine extends EventEmitter {
       const executionAdapter = task.executionKind === 'native' ? this.nativeAdapter : this.adapter;
       if (!executionAdapter) throw Object.assign(new Error('Native execution adapter is unavailable'), { executionNotStarted: true, nativeBlocked: true });
       const dispatchSessionId = task.dispatchedSessionId ?? cleanSessionId(task.sessionId) ?? cleanSessionId(task.teamId ? this.store.team(task.teamId)?.sessionId : null);
-      const handle = await executionAdapter.start({ ...task, sessionId: dispatchSessionId, prompt }, {
+      const executionEnv = this.attemptExecutionEnvs.get(attemptId) ?? null;
+      const handle = await executionAdapter.start({ ...task, sessionId: dispatchSessionId, ...(executionEnv ? { executionEnv } : {}), prompt }, {
         assertNativePermission: () => {
           const current = this._current(id, attemptId);
           if (current?.state !== 'dispatching' || !this._mayRun(current)) throw new Error('Native execution permission withdrawn before send');
@@ -1632,7 +1978,7 @@ export class Engine extends EventEmitter {
         try {
           const liveTeam = current.teamId ? this.store.team(current.teamId) : null;
           if (current.workspaceMode === 'git-worktree' && liveTeam?.repoPath) {
-            await removeAttemptWorktree({ repoPath: liveTeam.repoPath, cwd: current.cwd, allowedBaseDir: path.join(this.dataDir, 'workspaces') });
+            await removeAttemptWorktree({ repoPath: liveTeam.repoPath, cwd: current.cwd, allowedBaseDir: [path.join(this.dataDir, 'workspaces'), path.join(this.dataDir, 'wt-pools')] });
           } else {
             const wsRoot = path.resolve(this.dataDir, 'workspaces');
             const targetCwd = path.resolve(current.cwd);
@@ -1651,6 +1997,8 @@ export class Engine extends EventEmitter {
     } finally {
       clearTimeout(durationTimer);
       clearTimeout(graceTimer);
+      this.attemptExecutionEnvs.delete(attemptId);
+      try { this._cleanupAttemptTempDirs(task); } catch {}
       if (this.handles.get(id)?.attemptId === attemptId) this.handles.delete(id);
       const afterTask = this.store ? this.store.get(id) : null;
       if (budgetReservation?.enforced && task.teamId && this.budgetGuard) {
@@ -1658,6 +2006,22 @@ export class Engine extends EventEmitter {
           this.budgetGuard.releaseAttempt(task.teamId, attemptId);
         }
       }
+    }
+  }
+  _cleanupAttemptTempDirs(attemptMeta) {
+    const accel = attemptMeta?.accelerationStatus;
+    if (!accel || !this.dataDir) return;
+    const dataRoot = path.resolve(this.dataDir);
+    for (const candidatePath of [accel.overlayDir, accel.attemptCacheDir]) {
+      if (typeof candidatePath !== 'string' || !candidatePath) continue;
+      try {
+        const resolved = path.resolve(candidatePath);
+        const rel = path.relative(dataRoot, resolved);
+        if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+        if (!fs.existsSync(resolved)) continue;
+        if (fs.lstatSync(resolved).isSymbolicLink()) continue;
+        fs.rmSync(resolved, { recursive: true, force: true });
+      } catch {}
     }
   }
   _attemptMetadata(id, attemptId) {
@@ -1688,82 +2052,250 @@ export class Engine extends EventEmitter {
     task.executionUnresolved = !['completed', 'failed'].includes(result.status);
     task.runtimeError = result.error ? redactSecretsInText(errorText(result.error)) : null;
     task.error = task.runtimeError;
+    let verificationError = null;
+    let safeSealedCandidate = null;
     if (task.state === 'abandoned') { /* Preserve business abandonment while recording runtime evidence. */ }
     else if (task.control === 'pause') task.state = task.executionUnresolved ? 'paused-unconfirmed' : 'paused';
     else if (task.control === 'cancel') task.state = task.executionUnresolved ? 'cancelled-unconfirmed' : 'cancelled';
     else if (result.status === 'completed') {
       try { task.verification = await this._verify(task); task.state = task.checks.length ? 'checked' : 'submitted'; }
-      catch (error) { task.verification = error.verification ?? null; task.state = 'failed'; task.error = redactSecretsInText(error.message); }
+      catch (error) {
+        verificationError = error;
+        task.verification = error.verification ?? null;
+        safeSealedCandidate = error.safeSealedCandidate ?? null;
+        task.state = 'failed';
+        task.error = redactSecretsInText(error.message);
+      }
     } else task.state = result.status === 'failed' ? 'failed' : 'unknown';
     const finishedAt = now();
     task.finishedAt = finishedAt;
     task.durationMs = task.startedAt ? Math.max(0, Date.parse(finishedAt) - Date.parse(task.startedAt)) : null;
     if (this.closed) return;
-    const current = this._task(task.id);
-    if (current.attemptId !== task.attemptId || !current.executionUnresolved || ![...executing, 'unknown', 'paused-unconfirmed', 'cancelled-unconfirmed', 'abandoned'].includes(current.state)) return;
-    const abandoned = current.state === 'abandoned';
-    // Retain newer control/reconciliation metadata; only this attempt's result may be merged.
-    for (const key of ['resultFile', 'resultSha256', 'summary', 'usage', 'completionStatus', 'executionUnresolved', 'runtimeError', 'error', 'verification', 'state', 'finishedAt', 'durationMs']) current[key] = task[key];
-    task = current;
-    if (abandoned) task.state = 'abandoned';
-    else if (task.control === 'pause') task.state = task.executionUnresolved ? 'paused-unconfirmed' : 'paused';
-    else if (task.control === 'cancel') task.state = task.executionUnresolved ? 'cancelled-unconfirmed' : 'cancelled';
-    this.liveActivity.delete(task.id);
-    if (result.usage && task.teamId && this.budgetGuard) {
-      const usageUpdate = this.budgetGuard.recordUsageSnapshot(task.teamId, task.attemptId, task.threadId, result.usage);
-      if (usageUpdate?.justBreached) {
-        const t = this.store.team(task.teamId);
-        if (t && t.control !== 'cancel') {
-          t.control = 'pause';
-          this._saveTeam(t, 'budget-soft-limit-paused');
-          this._applyTeamIntent(t.id, false).catch(() => {});
-        }
+
+    let persistedCheckpoint = null;
+    if (safeSealedCandidate && !this.closed) {
+      const preCheck = this.store.get(task.id);
+      if (
+        preCheck
+        && preCheck.attemptId === task.attemptId
+        && (preCheck.attemptGeneration ?? 0) === (task.attemptGeneration ?? 0)
+        && preCheck.state !== 'abandoned'
+        && preCheck.control === 'run'
+      ) {
+        const savedPatch = storeGitPatch({
+          dataDir: this.dataDir,
+          taskId: task.id,
+          attemptId: task.attemptId,
+          patchBuffer: safeSealedCandidate.patchBuffer,
+          patchSha256: safeSealedCandidate.patchSha256,
+        });
+        persistedCheckpoint = buildSafeCheckpointRecord({
+          taskId: task.id,
+          attemptId: task.attemptId,
+          attemptGeneration: task.attemptGeneration ?? 0,
+          baseCommit: safeSealedCandidate.attemptStartCommit,
+          candidateTree: safeSealedCandidate.candidateTree,
+          patchFile: savedPatch.patchFile,
+          patchSha256: savedPatch.patchSha256,
+          changedPaths: safeSealedCandidate.changedPaths,
+        });
       }
     }
-    let breakerTripped = false;
-    if (task.teamId && this.budgetGuard) {
-      if (['checked', 'submitted', 'accepted'].includes(task.state)) {
-        this.budgetGuard.clearTaskErrorStreak(task.teamId, task.id);
-      } else if (task.state === 'failed' && !abandoned) {
-        const breaker = this.budgetGuard.recordTaskFailure(task.teamId, task.id, task.error || task.runtimeError || 'failed');
-        if (breaker?.tripBreaker) {
-          breakerTripped = true;
-          task.control = 'pause';
-          task.state = 'paused';
-          task.blockReason = 'same_error_breaker';
-          task.error = `Same error repeated ${breaker.consecutiveCount} times (fingerprint ${breaker.fingerprint}); paused for human review: ${task.error || ''}`;
+
+    const tx = this.store.transaction(() => {
+      const current = this.store.get(task.id);
+      if (
+        !current
+        || current.attemptId !== task.attemptId
+        || (current.attemptGeneration ?? 0) !== (task.attemptGeneration ?? 0)
+        || (task.attemptPreimageHash && current.attemptPreimageHash !== task.attemptPreimageHash)
+        || !current.executionUnresolved
+        || ![...executing, 'unknown', 'paused-unconfirmed', 'cancelled-unconfirmed', 'abandoned'].includes(current.state)
+      ) {
+        if (current) {
+          const reason = current.attemptId !== task.attemptId
+            ? 'attempt_id_mismatch'
+            : (current.attemptGeneration ?? 0) !== (task.attemptGeneration ?? 0)
+              ? 'attempt_generation_stale'
+              : (task.attemptPreimageHash && current.attemptPreimageHash !== task.attemptPreimageHash)
+                ? 'attempt_preimage_mismatch'
+                : 'execution_already_resolved';
+          this.store.event(current.id, {
+            at: now(),
+            type: 'stale-attempt-rejected',
+            staleAttemptId: task.attemptId,
+            staleAttemptGeneration: task.attemptGeneration ?? 0,
+            activeAttemptId: current.attemptId ?? null,
+            activeAttemptGeneration: current.attemptGeneration ?? 0,
+            reason,
+          });
+        }
+        return { rejected: true };
+      }
+
+      const abandoned = current.state === 'abandoned';
+      // Retain newer control/reconciliation metadata; only this bounded attempt generation may merge results.
+      for (const key of ['resultFile', 'resultSha256', 'summary', 'usage', 'completionStatus', 'executionUnresolved', 'runtimeError', 'error', 'verification', 'state', 'finishedAt', 'durationMs']) {
+        current[key] = task[key];
+      }
+      const target = current;
+      if (abandoned) target.state = 'abandoned';
+      else if (target.control === 'pause') target.state = target.executionUnresolved ? 'paused-unconfirmed' : 'paused';
+      else if (target.control === 'cancel') target.state = target.executionUnresolved ? 'cancelled-unconfirmed' : 'cancelled';
+
+      if (['checked', 'submitted'].includes(target.state) && !target.executionUnresolved && result.status === 'completed' && !abandoned) {
+        target.artifactDigest = computeArtifactDigest({
+          files: target.verification?.files ?? [],
+          candidateTree: target.verification?.git?.candidateTree ?? null,
+          patchSha256: target.verification?.git?.patchSha256 ?? null,
+          resultSha256: target.resultSha256 ?? null,
+        });
+      } else {
+        target.artifactDigest = null;
+      }
+
+      if (persistedCheckpoint && !abandoned && target.control === 'run' && target.state === 'failed') {
+        target.lastSafeCheckpoint = persistedCheckpoint;
+      }
+
+      let softPausedTeamId = null;
+      if (result.usage && target.teamId && this.budgetGuard) {
+        const usageUpdate = this.budgetGuard.recordUsageSnapshot(target.teamId, target.attemptId, target.threadId, result.usage);
+        if (usageUpdate?.justBreached) {
+          const t = this.store.team(target.teamId);
+          if (t && t.control !== 'cancel') {
+            t.control = 'pause';
+            this._saveTeam(t, 'budget-soft-limit-paused');
+            softPausedTeamId = t.id;
+          }
         }
       }
-      if (!task.executionUnresolved) {
-        this.budgetGuard.releaseAttempt(task.teamId, task.attemptId);
+
+      let breakerTripped = false;
+      if (target.teamId && this.budgetGuard) {
+        if (['checked', 'submitted', 'accepted'].includes(target.state)) {
+          this.budgetGuard.clearTaskErrorStreak(target.teamId, target.id);
+        } else if (target.state === 'failed' && !abandoned) {
+          const breaker = this.budgetGuard.recordTaskFailure(target.teamId, target.id, target.error || target.runtimeError || 'failed');
+          if (breaker?.tripBreaker) {
+            breakerTripped = true;
+            target.control = 'pause';
+            target.state = 'paused';
+            target.blockReason = 'same_error_breaker';
+            target.error = `Same error repeated ${breaker.consecutiveCount} times (fingerprint ${breaker.fingerprint}); paused for human review: ${target.error || ''}`;
+          }
+        }
+        if (!target.executionUnresolved) {
+          this.budgetGuard.releaseAttempt(target.teamId, target.attemptId);
+        }
       }
-    }
-    const isDurationTimedOut = Boolean(result.durationTimedOut || String(result.error || '').startsWith('budget_exceeded:duration'));
-    if (isDurationTimedOut) task.durationTimedOut = true;
-    const willAutoRetry = !isDurationTimedOut && !breakerTripped && !this.closed && !abandoned && result.status === 'failed' && !task.executionUnresolved && !task.verification && task.control === 'run' && task.state === 'failed' && (task.maxRetries ?? 0) > (task.retryCount ?? 0) && this._mayRun(task);
-    this._save(task, breakerTripped ? 'same-error-breaker-tripped' : 'execution-result', { status: result.status, ...(willAutoRetry ? { autoRetryPending: true } : {}) });
-    if (!this.closed && !abandoned && task.autoAccept === true && result.status === 'completed' && !task.executionUnresolved && this._mayRun(task) && task.state === 'checked' && task.checks.length > 0 && task.checks.some(check => check.type === 'node_test') && task.verification?.passed === true) {
+
+      const isDurationTimedOut = Boolean(result.durationTimedOut || String(result.error || '').startsWith('budget_exceeded:duration'));
+      if (isDurationTimedOut) target.durationTimedOut = true;
+
+      let failureClass = null;
+      if (!abandoned && ['checked', 'submitted', 'accepted'].includes(target.state)) {
+        target.lastFailureCategory = null;
+        target.lastRetryDigest = null;
+      } else if (!abandoned && (target.state === 'failed' || target.state === 'unknown' || result.status === 'interrupted' || breakerTripped)) {
+        failureClass = classifyAttemptFailure({
+          result,
+          verification: target.verification,
+          error: verificationError ?? target.error,
+          durationTimedOut: isDurationTimedOut,
+          breakerTripped,
+        });
+        target.lastFailureCategory = failureClass.category;
+        if (failureClass.escalatable) {
+          target.escalatableFailureCount = (target.escalatableFailureCount ?? 0) + 1;
+        }
+      }
+
+      const retryOnVerifFail = Boolean(
+        target.retryOnVerificationFailure
+        ?? (target.teamId ? this.store.team(target.teamId)?.retryOnVerificationFailure : false),
+      );
+      const retryEligible = Boolean(
+        failureClass?.retryable
+        && (
+          (result.status === 'failed' && !target.verification)
+          || (retryOnVerifFail && failureClass.category === 'verification_failed')
+        ),
+      );
+      const willAutoRetry = Boolean(
+        !isDurationTimedOut
+        && !breakerTripped
+        && !this.closed
+        && !abandoned
+        && !target.executionUnresolved
+        && target.control === 'run'
+        && target.state === 'failed'
+        && (target.maxRetries ?? 0) > (target.retryCount ?? 0)
+        && this._mayRun(target)
+        && retryEligible,
+      );
+
+      if (!abandoned && (willAutoRetry || failureClass?.category === 'verification_failed')) {
+        const digest = extractMinimalFailureDigest({
+          verification: target.verification,
+          error: verificationError ?? target.error,
+          maxBytes: 1500,
+        });
+        target.lastRetryDigest = digest || null;
+      } else if (!abandoned && target.state === 'failed') {
+        target.lastRetryDigest = null;
+      }
+
+      const changes = [];
+      changes.push(this._writeChange(target, breakerTripped ? 'same-error-breaker-tripped' : 'execution-result', {
+        status: result.status,
+        ...(failureClass ? { failureCategory: failureClass.category } : {}),
+        ...(willAutoRetry ? { autoRetryPending: true } : {}),
+      }));
+
+      if (willAutoRetry && !this.closed && this._mayRun(target)) {
+        const attemptNum = (target.retryCount ?? 0) + 1;
+        const backoffMs = Math.min(30000, this.retryBaseDelayMs * (2 ** (attemptNum - 1)));
+        const lastFailure = target.error;
+        target.retryCount = attemptNum;
+        target.nextRetryAt = Date.now() + backoffMs;
+        target.state = 'queued';
+        target.blockReason = null;
+        target.error = null;
+        changes.push(this._writeChange(target, 'auto-retry-scheduled', {
+          retryCount: attemptNum,
+          maxRetries: target.maxRetries,
+          backoffMs,
+          lastError: lastFailure,
+          nextRetryAt: new Date(target.nextRetryAt).toISOString(),
+          failureCategory: failureClass?.category ?? null,
+          escalatableFailureCount: target.escalatableFailureCount ?? 0,
+        }));
+      }
+
+      return { rejected: false, abandoned, task: clone(target), changes, softPausedTeamId };
+    });
+
+    if (tx.rejected) return;
+    this.liveActivity.delete(tx.task.id);
+    for (const ch of tx.changes) this.emit('change', ch);
+    if (tx.softPausedTeamId) this._applyTeamIntent(tx.softPausedTeamId, false).catch(() => {});
+
+    if (!this.closed && !tx.abandoned && tx.task.autoAccept === true && result.status === 'completed' && !tx.task.executionUnresolved && this._mayRun(tx.task) && tx.task.state === 'checked' && tx.task.checks.length > 0 && tx.task.checks.some(check => check.type === 'node_test') && tx.task.verification?.passed === true) {
       try {
-        await this.accept(task.id, {
-          expectedRevision: task.revision,
+        await this.accept(tx.task.id, {
+          expectedRevision: tx.task.revision,
+          expectedAttemptId: tx.task.attemptId,
+          expectedAttemptGeneration: tx.task.attemptGeneration ?? 0,
+          expectedPreimageHash: tx.task.attemptPreimageHash ?? null,
+          expectedArtifactDigest: tx.task.artifactDigest ?? null,
           actor: 'engine:auto-verified',
           reason: 'Auto-accepted after all registered verification checks passed',
         });
         return;
       } catch (error) {
-        this.emit('diagnostic', { taskId: task.id, error: `Auto-accept skipped: ${error.message}` });
+        this.emit('diagnostic', { taskId: tx.task.id, error: `Auto-accept skipped: ${error.message}` });
       }
-    }
-    if (willAutoRetry && !this.closed && this._mayRun(task)) {
-      const attemptNum = (task.retryCount ?? 0) + 1;
-      const backoffMs = Math.min(30000, this.retryBaseDelayMs * (2 ** (attemptNum - 1)));
-      const lastFailure = task.error;
-      task.retryCount = attemptNum;
-      task.nextRetryAt = Date.now() + backoffMs;
-      task.state = 'queued';
-      task.blockReason = null;
-      task.error = null;
-      this._save(task, 'auto-retry-scheduled', { retryCount: attemptNum, maxRetries: task.maxRetries, backoffMs, lastError: lastFailure, nextRetryAt: new Date(task.nextRetryAt).toISOString() });
     }
     this.runDue().catch(() => {});
   }
@@ -1783,7 +2315,7 @@ export class Engine extends EventEmitter {
   _verificationFailure(task, error) {
     if (this.closed || this.verifying.has(task.id) || this._task(task.id).revision !== task.revision) return;
     const safeMsg = redactSecretsInText(error.message);
-    task.state = 'failed'; task.error = safeMsg;
+    task.state = 'failed'; task.error = safeMsg; task.artifactDigest = null;
     task.verification = error.verification ?? { at: now(), status: 'failed', passed: false, files: [], checks: [], error: safeMsg };
     this._save(task, 'verification-failed');
   }
@@ -1799,18 +2331,52 @@ export class Engine extends EventEmitter {
     if (task.completionStatus === 'failed') task.runtimeError ??= task.error;
     task.error = task.runtimeError ?? null;
     task.verification = verification; task.state = 'checked';
+    task.artifactDigest = task.completionStatus === 'completed'
+      ? computeArtifactDigest({
+          files: verification.files ?? [],
+          candidateTree: verification.git?.candidateTree ?? null,
+          patchSha256: verification.git?.patchSha256 ?? null,
+          resultSha256: task.resultSha256 ?? null,
+        })
+      : null;
     return this._save(task, 'artifacts-rechecked', { hostCompletionStatus: task.completionStatus, artifactOnly: verification.artifactOnly });
   }
   async accept(id, options = {}) {
     if (!options || typeof options !== 'object' || Array.isArray(options)) throw new Error('Acceptance options must be an object');
-    const { expectedRevision, acknowledgeHostFailure = false } = options;
+    const {
+      expectedRevision,
+      expectedAttemptId,
+      expectedAttemptGeneration,
+      expectedPreimageHash,
+      expectedArtifactDigest,
+      acknowledgeHostFailure = false,
+    } = options;
     if (expectedRevision !== undefined && (!Number.isSafeInteger(expectedRevision) || expectedRevision < 0)) throw new Error('expectedRevision must be a non-negative safe integer');
+    if (expectedAttemptId !== undefined && expectedAttemptId !== null && (typeof expectedAttemptId !== 'string' || !expectedAttemptId.trim())) throw new Error('expectedAttemptId must be a non-empty string');
+    if (expectedAttemptGeneration !== undefined && (!Number.isSafeInteger(expectedAttemptGeneration) || expectedAttemptGeneration < 0)) throw new Error('expectedAttemptGeneration must be a non-negative safe integer');
+    if (expectedPreimageHash !== undefined && expectedPreimageHash !== null && (typeof expectedPreimageHash !== 'string' || !expectedPreimageHash.trim())) throw new Error('expectedPreimageHash must be a non-empty string');
+    if (expectedArtifactDigest !== undefined && expectedArtifactDigest !== null && (typeof expectedArtifactDigest !== 'string' || !expectedArtifactDigest.trim())) throw new Error('expectedArtifactDigest must be a non-empty string');
     if (typeof acknowledgeHostFailure !== 'boolean') throw new Error('acknowledgeHostFailure must be boolean');
     if (options.reason != null && (typeof options.reason !== 'string' || !options.reason.trim() || options.reason.length > 2000)) throw new Error('Acceptance reason must be non-empty and at most 2000 characters');
     if (options.actor !== undefined && (typeof options.actor !== 'string' || !options.actor.trim() || options.actor.length > 200)) throw new Error('Acceptance actor must be non-empty and at most 200 characters');
     const reason = options.reason?.trim() ?? null, actor = options.actor?.trim() ?? 'unknown';
     const task = this._task(id);
     if (expectedRevision !== undefined && expectedRevision !== task.revision) throw new Error('Task revision changed; refresh before acceptance');
+    assertFencingMatch({
+      actual: {
+        attemptId: task.attemptId ?? null,
+        attemptGeneration: task.attemptGeneration ?? 0,
+        preimageHash: task.attemptPreimageHash ?? null,
+        artifactDigest: task.artifactDigest ?? null,
+      },
+      expected: {
+        ...(expectedAttemptId !== undefined ? { attemptId: expectedAttemptId } : {}),
+        ...(expectedAttemptGeneration !== undefined ? { attemptGeneration: expectedAttemptGeneration } : {}),
+        ...(expectedPreimageHash !== undefined && expectedPreimageHash !== null ? { preimageHash: expectedPreimageHash } : {}),
+        ...(expectedArtifactDigest !== undefined && expectedArtifactDigest !== null ? { artifactDigest: expectedArtifactDigest } : {}),
+      },
+      context: 'acceptance-preflight',
+    });
     if (!['checked', 'submitted'].includes(task.state) || task.executionUnresolved || task.control !== 'run') throw new Error('Task is not ready for acceptance');
     if (task.checks.length && task.verification?.passed !== true) throw new Error('Task is not ready for acceptance: checks have not passed');
     if (task.completionStatus === 'failed' && !acknowledgeHostFailure) throw new Error('Failed host completion requires acknowledgeHostFailure: true and a reason');
@@ -1858,19 +2424,81 @@ export class Engine extends EventEmitter {
       await this._assertDependencyVersions(task);
       await this._assertResultVersion(task);
     } catch (error) { this._verificationFailure(task, error); throw error; }
-    if (this._task(id).revision !== task.revision) throw new Error('Task changed during verification; recheck required');
-    task.verification = verification; task.state = 'accepted';
-    task.acceptance = { at: now(), kind: actor === 'engine:auto-verified' ? 'auto-verified-acceptance' : 'explicit-caller-acceptance', independentQualityGuarantee: false,
-      actor, actorAssurance: 'caller-reported', reason, acknowledgeHostFailure, expectedRevision: expectedRevision ?? null, observedRevision: task.revision,
-      versionPinned: expectedRevision !== undefined, snapshotId: snapshot.id,
-      ...(isWorktree && verification.git ? { git: { ...clone(verification.git), repoPath: team?.repoPath ?? null, baseCommit: team?.baseCommit ?? null } } : {}),
-      hostCompletionStatus: task.completionStatus ?? null, attemptId: task.attemptId, resultFile: task.resultFile ?? null, resultSha256: task.resultSha256 ?? null,
-      artifacts: clone(verification.files), checks: clone(verification.checks), checkDefinitions: clone(task.checks), verifiedAt: verification.at,
-      dependencyVersions: clone(task.dependencyVersions ?? []) };
+    if (!Array.isArray(snapshot?.manifest?.files)) throw new Error('Frozen snapshot manifest missing files for acceptance');
+    const reverifiedDigest = computeArtifactDigest({
+      files: snapshot.manifest.files,
+      candidateTree: verification.git?.candidateTree ?? null,
+      patchSha256: verification.git?.patchSha256 ?? null,
+      resultSha256: snapshot.manifest.result?.sha256 ?? task.resultSha256 ?? null,
+    });
     const worktreeToClean = isWorktree && team?.repoPath && task.cwd ? { repoPath: team.repoPath, cwd: task.cwd } : null;
-    const value = this._save(task, 'accepted');
+    const acceptedTx = this.store.transaction(() => {
+      const current = this.store.get(id);
+      if (!current || current.revision !== task.revision) throw new Error('Task changed during verification; recheck required');
+      if (current.artifactDigest && reverifiedDigest !== current.artifactDigest) {
+        assertFencingMatch({
+          actual: { artifactDigest: reverifiedDigest },
+          expected: { artifactDigest: current.artifactDigest },
+          context: 'acceptance-snapshot-integrity',
+        });
+      }
+      assertFencingMatch({
+        actual: {
+          attemptId: current.attemptId ?? null,
+          attemptGeneration: current.attemptGeneration ?? 0,
+          preimageHash: current.attemptPreimageHash ?? null,
+          artifactDigest: reverifiedDigest,
+        },
+        expected: {
+          attemptId: task.attemptId ?? null,
+          attemptGeneration: task.attemptGeneration ?? 0,
+          preimageHash: task.attemptPreimageHash ?? null,
+          ...(expectedAttemptId !== undefined ? { attemptId: expectedAttemptId } : {}),
+          ...(expectedAttemptGeneration !== undefined ? { attemptGeneration: expectedAttemptGeneration } : {}),
+          ...(expectedPreimageHash !== undefined && expectedPreimageHash !== null ? { preimageHash: expectedPreimageHash } : {}),
+          ...(expectedArtifactDigest !== undefined && expectedArtifactDigest !== null ? { artifactDigest: expectedArtifactDigest } : {}),
+        },
+        context: 'acceptance-commit',
+      });
+      current.artifactDigest = reverifiedDigest;
+      current.verification = verification;
+      current.state = 'accepted';
+      current.acceptance = {
+        at: now(),
+        kind: actor === 'engine:auto-verified' ? 'auto-verified-acceptance' : 'explicit-caller-acceptance',
+        independentQualityGuarantee: false,
+        actor,
+        actorAssurance: 'caller-reported',
+        reason,
+        acknowledgeHostFailure,
+        expectedRevision: expectedRevision ?? null,
+        observedRevision: current.revision,
+        versionPinned: expectedRevision !== undefined,
+        snapshotId: snapshot.id,
+        ...(isWorktree && verification.git ? { git: { ...clone(verification.git), repoPath: team?.repoPath ?? null, baseCommit: team?.baseCommit ?? null } } : {}),
+        hostCompletionStatus: current.completionStatus ?? null,
+        attemptId: current.attemptId,
+        attemptGeneration: current.attemptGeneration ?? 0,
+        preimageHash: current.attemptPreimageHash ?? null,
+        artifactDigest: reverifiedDigest,
+        resultFile: current.resultFile ?? null,
+        resultSha256: current.resultSha256 ?? null,
+        artifacts: clone(verification.files),
+        checks: clone(verification.checks),
+        checkDefinitions: clone(current.checks),
+        verifiedAt: verification.at,
+        dependencyVersions: clone(current.dependencyVersions ?? []),
+      };
+      const change = this._writeChange(current, 'accepted');
+      return { value: clone(current), change };
+    });
+    this.emit('change', acceptedTx.change);
+    const value = acceptedTx.value;
     if (worktreeToClean) {
-      await removeAttemptWorktree({ ...worktreeToClean, allowedBaseDir: path.join(this.dataDir, 'workspaces') }).catch(err => {
+      await removeAttemptWorktree({
+        ...worktreeToClean,
+        allowedBaseDir: [path.join(this.dataDir, 'workspaces'), path.join(this.dataDir, 'wt-pools')],
+      }).catch(err => {
         this.emit('diagnostic', { taskId: task.id, error: `Worktree cleanup warning after acceptance: ${err.message}` });
       });
     }
@@ -1888,6 +2516,10 @@ export class Engine extends EventEmitter {
       try {
         const updated = await this.accept(task.id, {
           expectedRevision: task.revision,
+          expectedAttemptId: task.attemptId ?? undefined,
+          expectedAttemptGeneration: task.attemptGeneration ?? 0,
+          expectedPreimageHash: task.attemptPreimageHash ?? undefined,
+          expectedArtifactDigest: task.artifactDigest ?? undefined,
           actor,
           reason: 'Batch-accepted verified task from team overview',
         });
@@ -2001,7 +2633,7 @@ export class Engine extends EventEmitter {
       task.control = 'run';
       if (!task.attemptId) task.state = 'queued';
       else if (task.state === 'paused') {
-        if (task.completionStatus === 'not-started') task.state = 'queued';
+        if (task.completionStatus === 'not-started' || ((task.reworkCount ?? 0) > 0 && task.completionStatus === null && task.resultFile === null)) task.state = 'queued';
         else if (task.resultFile && task.completionStatus === 'completed') { task.verification = await this._verify(task); task.state = task.checks.length ? 'checked' : 'submitted'; }
         else if (task.completionStatus === 'failed') task.state = 'failed';
         else throw new Error('Attempt needs explicit retry');
@@ -2068,14 +2700,18 @@ export class Engine extends EventEmitter {
     task.reworkCount = (task.reworkCount ?? 0) + 1;
     task.reworkFeedback = feedback;
     task.reworkPriorFailures = failedChecks;
+    task.escalatableFailureCount = (task.escalatableFailureCount ?? 0) + 1;
+    task.lastFailureCategory = 'rework';
+    task.lastRetryDigest = null;
+    task.artifactDigest = null;
     task.retryCount = 0;
     task.nextRetryAt = null;
     task.control = task.teamId && this._team(task.teamId).control === 'pause' ? 'pause' : 'run';
     task.state = task.control === 'pause' ? 'paused' : 'queued';
     if (task.control === 'pause' && task.teamId) task.teamPauseOrigin = { teamId: task.teamId, priorControl: 'run' };
-    task.error = null; task.runtimeError = null; task.verification = null; task.summary = null; task.resultFile = null; task.resultSha256 = null; task.completionStatus = null; task.usage = null; task.startedAt = null; task.finishedAt = null; task.durationMs = null; task.recovery = null; task.recoveryTerminal = null; task.durationTimedOut = false; delete task.artifacts; delete task.acceptance; delete task.conflictDependencyVersions; delete task.autoAcceptBlockedReason;
+    task.error = null; task.runtimeError = null; task.verification = null; task.summary = null; task.resultFile = null; task.resultSha256 = null; task.completionStatus = null; task.usage = null; task.startedAt = null; task.finishedAt = null; task.durationMs = null; task.recovery = null; task.recoveryTerminal = null; task.durationTimedOut = false; delete task.lastSafeCheckpoint; delete task.artifacts; delete task.acceptance; delete task.conflictDependencyVersions; delete task.autoAcceptBlockedReason;
     this.liveActivity.delete(task.id);
-    const saved = this._save(task, 'rework-requested', { reworkCount: task.reworkCount, actor });
+    const saved = this._save(task, 'rework-requested', { reworkCount: task.reworkCount, escalatableFailureCount: task.escalatableFailureCount, actor });
     if (task.control === 'run') this.runDue().catch(() => {});
     return saved;
   }

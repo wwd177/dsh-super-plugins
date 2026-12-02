@@ -254,6 +254,10 @@ export function assertNoSymlinksOrJunctions(rootDir, { skipTop = new Set(['.git'
         violations.push(`${childRel} (symlink/junction)`);
         continue;
       }
+      if (st.isFile() && st.nlink !== 1n) {
+        violations.push(`${childRel} (hardlink nlink=${st.nlink})`);
+        continue;
+      }
       if (st.isDirectory()) {
         let realChild;
         try { realChild = fs.realpathSync(full); } catch { violations.push(`${childRel} (unresolvable directory link)`); continue; }
@@ -274,8 +278,11 @@ export function assertNoSymlinksOrJunctions(rootDir, { skipTop = new Set(['.git'
 export async function removeAttemptWorktree({ repoPath, cwd, allowedBaseDir = null }) {
   if (!cwd) return;
   const resolvedCwd = path.resolve(cwd);
-  if (allowedBaseDir && !isSameOrInside(resolvedCwd, allowedBaseDir)) {
-    throw new Error('Refusing to remove worktree outside engine data directory');
+  if (allowedBaseDir) {
+    const allowedList = Array.isArray(allowedBaseDir) ? allowedBaseDir : [allowedBaseDir];
+    if (!allowedList.some(dir => dir && isSameOrInside(resolvedCwd, dir))) {
+      throw new Error('Refusing to remove worktree outside engine data directory');
+    }
   }
   try {
     await runGit(['worktree', 'remove', '--force', resolvedCwd], { cwd: repoPath, timeoutMs: 30000 });
@@ -288,11 +295,21 @@ export async function removeAttemptWorktree({ repoPath, cwd, allowedBaseDir = nu
   } catch {}
 }
 
-export async function prepareAttemptWorktree({ repoPath, baseCommit, cwd, dependencyPatches = [], allowedBaseDir = null }) {
+export async function prepareAttemptWorktree({
+  repoPath,
+  baseCommit,
+  cwd,
+  dependencyPatches = [],
+  checkpointResolver = null,
+  allowedBaseDir = null,
+}) {
   if (!OID_RE.test(baseCommit ?? '')) throw new Error('Invalid baseCommit for git worktree');
   if (fs.existsSync(cwd)) throw new Error('Attempt worktree target directory already exists');
   await gitOk(['worktree', 'add', '--detach', cwd, baseCommit], { cwd: repoPath, timeoutMs: 60000 });
   const appliedDependencies = [];
+  let checkpointApplied = false;
+  let checkpointId = null;
+  let checkpointDiscardedReason = null;
   try {
     let anyApplied = false;
     for (const dep of dependencyPatches) {
@@ -328,7 +345,52 @@ export async function prepareAttemptWorktree({ repoPath, baseCommit, cwd, depend
       }
     }
     const attemptStartCommit = (await gitOk(['rev-parse', '--verify', 'HEAD'], { cwd })).stdout.toString('utf8').trim();
-    return { cwd, baseCommit, attemptStartCommit, appliedDependencies };
+    if (typeof checkpointResolver === 'function') {
+      const cpData = await checkpointResolver({ attemptStartCommit });
+      if (cpData?.discardedReason) {
+        checkpointDiscardedReason = cpData.discardedReason;
+      } else if (cpData?.patchBytes && cpData?.expectedCandidateTree) {
+        const cpBuf = Buffer.isBuffer(cpData.patchBytes) ? cpData.patchBytes : Buffer.from(cpData.patchBytes);
+        const resetClean = async reason => {
+          checkpointApplied = false;
+          checkpointDiscardedReason = reason;
+          await gitOk(['reset', '--hard', attemptStartCommit], { cwd, timeoutMs: 30000 });
+          await gitOk(['clean', '-fd'], { cwd, timeoutMs: 30000 });
+        };
+        if (cpBuf.length === 0) {
+          await resetClean('checkpoint_empty_patch');
+        } else {
+          const cpApply = await runGit(['apply', '--whitespace=nowarn'], { cwd, input: cpBuf, timeoutMs: 60000 });
+          if (cpApply.code !== 0) {
+            await resetClean(`checkpoint_apply_conflict: ${(cpApply.stderr || '').trim().slice(0, 200)}`);
+          } else {
+            const verifyIdx = path.join(os.tmpdir(), `superagent-cp-idx-${randomUUID()}`);
+            try {
+              await gitOk(['read-tree', attemptStartCommit], { cwd, env: { GIT_INDEX_FILE: verifyIdx } });
+              await gitOk(['add', '-A', '--', '.'], { cwd, env: { GIT_INDEX_FILE: verifyIdx } });
+              const replayedTree = (await gitOk(['write-tree'], { cwd, env: { GIT_INDEX_FILE: verifyIdx } })).stdout.toString('utf8').trim();
+              if (replayedTree !== cpData.expectedCandidateTree) {
+                await resetClean(`checkpoint_tree_mismatch:${replayedTree}!=${cpData.expectedCandidateTree}`);
+              } else {
+                checkpointApplied = true;
+                checkpointId = cpData.checkpointId ?? null;
+              }
+            } finally {
+              try { if (fs.existsSync(verifyIdx)) fs.rmSync(verifyIdx, { force: true }); } catch {}
+            }
+          }
+        }
+      }
+    }
+    return {
+      cwd,
+      baseCommit,
+      attemptStartCommit,
+      appliedDependencies,
+      checkpointApplied,
+      checkpointId,
+      checkpointDiscardedReason,
+    };
   } catch (error) {
     await removeAttemptWorktree({ repoPath, cwd, allowedBaseDir }).catch(() => {});
     throw error;

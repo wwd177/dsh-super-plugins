@@ -32,6 +32,7 @@ import {
 import { probeHostIsolationPosture } from './process-isolation.mjs';
 import { RemoteDeliveryService } from './remote-delivery.mjs';
 import { probeRepoEnvironment, approveEnvRecipe, WorktreeEnvManager } from './env-recipe.mjs';
+import { computeFencingHash } from './attempt-fencing.mjs';
 
 const now = () => new Date().toISOString();
 
@@ -235,6 +236,14 @@ export class DeliveryService {
     const resolvedTargetRef = targetRef
       ? String(targetRef).trim()
       : (team.baseBranch ? `refs/heads/${team.baseBranch}` : 'HEAD');
+    const selectedExpectations = selectedTasks.map(t => ({
+      taskId: t.id,
+      snapshotId: t.acceptance?.snapshotId ?? null,
+      attemptId: t.acceptance?.attemptId ?? t.attemptId ?? null,
+      attemptGeneration: t.acceptance?.attemptGeneration ?? t.attemptGeneration ?? 0,
+      preimageHash: t.acceptance?.preimageHash ?? t.attemptPreimageHash ?? null,
+      artifactDigest: t.acceptance?.artifactDigest ?? null,
+    }));
     const candidateId = `cand-${randomUUID().slice(0, 12)}`;
     const evidenceDir = path.join(this.dataDir, 'merge-evidence', team.id, candidateId);
     fs.mkdirSync(evidenceDir, { recursive: true });
@@ -291,6 +300,9 @@ export class DeliveryService {
       }
     }
 
+    const fencingLedger = selectedExpectations;
+    const fencingHash = computeFencingHash(fencingLedger);
+
     const candidateDraft = {
       id: candidateId,
       teamId: team.id,
@@ -304,6 +316,8 @@ export class DeliveryService {
       criteriaRevision: frozenCriteria?.revision ?? null,
       gateHash: frozenCriteria?.gateHash ?? null,
       manifestHash,
+      fencingLedger,
+      fencingHash,
       entries: canonicalEntries,
       treeOid: assembled.treeOid,
       commitOid: assembled.commitOid,
@@ -321,29 +335,53 @@ export class DeliveryService {
       createdAt: now(),
     };
 
-    const signoffs = this.store.criteriaSignoffs(team.id);
-    const goalEvaluation = evaluateGoalCriteria({
-      frozenCriteria,
-      candidate: candidateDraft,
-      tasks: allTasks,
-      checkEvidence,
-      signoffs,
+    const candidate = this.store.transaction(() => {
+      const liveTasks = this.store.teamTasks(team.id);
+      for (const exp of selectedExpectations) {
+        const cur = liveTasks.find(t => t.id === exp.taskId);
+        const curSnap = cur?.acceptance?.snapshotId ?? null;
+        const curAttemptId = cur?.acceptance?.attemptId ?? cur?.attemptId ?? null;
+        const curGen = cur?.acceptance?.attemptGeneration ?? cur?.attemptGeneration ?? 0;
+        const curDigest = cur?.acceptance?.artifactDigest ?? null;
+        if (
+          !cur
+          || cur.state !== 'accepted'
+          || curSnap !== exp.snapshotId
+          || curAttemptId !== exp.attemptId
+          || curGen !== exp.attemptGeneration
+          || curDigest !== exp.artifactDigest
+        ) {
+          throw Object.assign(
+            new Error(`Task ${exp.taskId} changed or was superseded while assembling candidate ${candidateId}`),
+            { code: 'CANDIDATE_FENCING_STALE', taskId: exp.taskId },
+          );
+        }
+      }
+      const signoffs = this.store.criteriaSignoffs(team.id);
+      const goalEvaluation = evaluateGoalCriteria({
+        frozenCriteria,
+        candidate: candidateDraft,
+        tasks: liveTasks,
+        checkEvidence,
+        signoffs,
+      });
+
+      const hasFailedCheck = assembled.integrationCheck?.passed === false
+        || selectedTasks.some(t => t.verification?.passed === false && !t.acceptance?.acknowledgeHostFailure);
+      const finalized = {
+        ...candidateDraft,
+        goalEvaluation,
+        status: hasFailedCheck
+          ? 'verification_failed'
+          : (goalEvaluation.goalPassed ? 'goal_verified' : 'ready_for_review'),
+      };
+
+      this.store.saveCandidate(finalized);
+      const freshTeam = this._team(team.id);
+      freshTeam.latestCandidateId = finalized.id;
+      this._saveTeam(freshTeam, 'candidate-created');
+      return finalized;
     });
-
-    const hasFailedCheck = assembled.integrationCheck?.passed === false
-      || selectedTasks.some(t => t.verification?.passed === false && !t.acceptance?.acknowledgeHostFailure);
-    const candidate = {
-      ...candidateDraft,
-      goalEvaluation,
-      status: hasFailedCheck
-        ? 'verification_failed'
-        : (goalEvaluation.goalPassed ? 'goal_verified' : 'ready_for_review'),
-    };
-
-    this.store.saveCandidate(candidate);
-    const freshTeam = this._team(team.id);
-    freshTeam.latestCandidateId = candidate.id;
-    this._saveTeam(freshTeam, 'candidate-created');
 
     return { ok: assembled.ok, candidate };
   }
@@ -392,6 +430,7 @@ export class DeliveryService {
     purpose = 'local_publish',
     branchName = null,
     targetRef = null,
+    expectedOldOid = null,
     actor = 'user',
     note = null,
     requireGoalPassed = false,
@@ -457,6 +496,7 @@ export class DeliveryService {
         candidate,
         purpose,
         targetRef: resolvedTargetRef,
+        expectedOldOid,
         actor,
         note,
       });
@@ -486,8 +526,10 @@ export class DeliveryService {
     approvalId,
     branchName = null,
     expectedOldOid = ZERO_OID,
+    expectedFencingHash = null,
     _testCrashAfterGitUpdateRef = false,
   } = {}) {
+    const resolvedExpectedOld = expectedOldOid || ZERO_OID;
     const prepared = this.store.transaction(() => {
       const team = this._team(teamId);
       const candidate = this.store.candidate(candidateId);
@@ -498,6 +540,12 @@ export class DeliveryService {
         throw Object.assign(
           new Error(`Candidate ${candidate.id} failed verification checks and cannot be published`),
           { code: 'CANDIDATE_VERIFICATION_FAILED' },
+        );
+      }
+      if (expectedFencingHash && candidate.fencingHash !== expectedFencingHash) {
+        throw Object.assign(
+          new Error(`Candidate ${candidate.id} fencingHash mismatch (expected ${expectedFencingHash}, actual ${candidate.fencingHash ?? 'none'})`),
+          { code: 'CANDIDATE_FENCING_STALE' },
         );
       }
       const approval = this.store.candidateApproval(approvalId);
@@ -514,12 +562,13 @@ export class DeliveryService {
         candidate,
         purpose: 'local_publish',
         targetRef,
+        expectedOldOid: resolvedExpectedOld,
         currentCriteriaRevision: frozenCriteria?.revision ?? null,
         currentGateHash: frozenCriteria?.gateHash ?? null,
       });
 
-      const existingPending = this.store.teamPublishIntents(team.id)
-        .find(i => i.targetRef === targetRef && i.status === 'pending_git');
+      const allIntents = this.store.teamPublishIntents(team.id);
+      const existingPending = allIntents.find(i => i.targetRef === targetRef && i.status === 'pending_git');
       if (existingPending) {
         throw Object.assign(
           new Error(`Target ref ${targetRef} already has an unresolved publish intent (${existingPending.id}); run reconcile first`),
@@ -527,15 +576,28 @@ export class DeliveryService {
         );
       }
 
+      const existingPublished = allIntents.find(
+        i => i.status === 'published'
+          && i.candidateId === candidate.id
+          && i.approvalId === approval.id
+          && i.targetRef === targetRef
+          && (i.expectedOldOid || ZERO_OID) === resolvedExpectedOld,
+      );
+      if (existingPublished) {
+        return { team, candidate, targetRef, replayIntent: existingPublished };
+      }
+
       const intent = {
         id: `pub-${randomUUID().slice(0, 12)}`,
         teamId: team.id,
         candidateId: candidate.id,
         approvalId: approval.id,
+        candidateFencingHash: candidate.fencingHash ?? null,
+        approvalFencingHash: approval.candidateFencingHash ?? null,
         repoPath: candidate.repoPath,
         targetRef,
         branch: targetRef.slice('refs/heads/'.length),
-        expectedOldOid: expectedOldOid || ZERO_OID,
+        expectedOldOid: resolvedExpectedOld,
         targetOid: candidate.commitOid,
         status: 'pending_git',
         createdAt: now(),
@@ -544,6 +606,31 @@ export class DeliveryService {
       this.store.savePublishIntent(intent);
       return { team, candidate, targetRef, intent };
     });
+
+    if (prepared.replayIntent) {
+      const { candidate, targetRef, replayIntent } = prepared;
+      const observedOid = await inspectLocalRef({ repoPath: candidate.repoPath, ref: targetRef });
+      if (observedOid !== candidate.commitOid) {
+        throw Object.assign(
+          new Error(`Cannot replay published intent ${replayIntent.id}: local ref ${targetRef} drifted to ${observedOid ?? 'missing'} instead of ${candidate.commitOid}`),
+          { code: 'EXTERNAL_DRIFT', observedOid, expectedOid: candidate.commitOid },
+        );
+      }
+      return {
+        ok: true,
+        idempotentReplay: true,
+        scope: 'local_branch_only',
+        remoteMerged: false,
+        intentId: replayIntent.id,
+        candidateId: candidate.id,
+        branch: replayIntent.branch,
+        ref: targetRef,
+        commitOid: candidate.commitOid,
+        treeOid: candidate.treeOid,
+        isPartial: candidate.isPartial,
+        goalPassed: Boolean(candidate.goalEvaluation?.goalPassed),
+      };
+    }
 
     const { team, candidate, targetRef, intent } = prepared;
     let published;

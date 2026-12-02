@@ -91,6 +91,7 @@ export function createApprovalRecord({
   candidate,
   purpose = 'local_publish',
   targetRef,
+  expectedOldOid = null,
   actor = 'user',
   note = null,
 }) {
@@ -109,6 +110,8 @@ export function createApprovalRecord({
     candidateId: candidate.id,
     candidateCommitOid: candidate.commitOid,
     candidateManifestHash: candidate.manifestHash,
+    candidateFencingHash: candidate.fencingHash ?? null,
+    expectedOldOid: expectedOldOid ? String(expectedOldOid).trim() : null,
     purpose,
     targetRef: targetRef.trim(),
     criteriaRevision: candidate.criteriaRevision ?? null,
@@ -122,13 +125,14 @@ export function createApprovalRecord({
 }
 
 /**
- * 严格核验批准是否可用于本次操作（R3：候选、批准用途、目标位置、门禁版本均不可漂移）。
+ * 严格核验批准是否可用于本次操作（R3：候选、批准用途、目标位置、门禁版本、Fencing Hash 均不可漂移）。
  */
 export function assertApprovalValid({
   approval,
   candidate,
   purpose,
   targetRef,
+  expectedOldOid = null,
   currentCriteriaRevision = null,
   currentGateHash = null,
 }) {
@@ -145,6 +149,18 @@ export function assertApprovalValid({
     throw Object.assign(
       new Error(`Approval ${approval.id} is bound to candidate ${approval.candidateId}, not ${candidate?.id}`),
       { code: 'APPROVAL_CANDIDATE_MISMATCH' },
+    );
+  }
+  if (approval.candidateFencingHash && candidate?.fencingHash && approval.candidateFencingHash !== candidate.fencingHash) {
+    throw Object.assign(
+      new Error(`Approval ${approval.id} fencing hash drifted from candidate ${candidate.id}`),
+      { code: 'APPROVAL_FENCING_MISMATCH' },
+    );
+  }
+  if (approval.expectedOldOid && expectedOldOid && approval.expectedOldOid !== expectedOldOid) {
+    throw Object.assign(
+      new Error(`Approval ${approval.id} is bound to expectedOldOid=${approval.expectedOldOid}, not ${expectedOldOid}`),
+      { code: 'APPROVAL_OLD_OID_MISMATCH' },
     );
   }
   if (approval.purpose !== purpose) {

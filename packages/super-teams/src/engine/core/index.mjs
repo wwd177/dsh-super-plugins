@@ -12,3 +12,6 @@ export * from './src/bench-harness.mjs';
 export * from './src/contract-spec.mjs';
 export * from './src/topology-router.mjs';
 export * from './src/action-registry.mjs';
+export * from './src/attempt-fencing.mjs';
+export * from './src/model-routing.mjs';
+export * from './src/worktree-accel.mjs';

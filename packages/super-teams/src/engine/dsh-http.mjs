@@ -493,7 +493,7 @@ export function createDshEngineRouter({
         if (req.method === 'POST') {
           const actor = input.actor ?? 'dsh-workbench:user';
           if (parts[3] === 'control') return send(200, await engine.control(id, input.action));
-          if (parts[3] === 'accept') return send(200, await engine.accept(id, { expectedRevision: input.expectedRevision, reason: input.reason, actor, acknowledgeHostFailure: input.acknowledgeHostFailure }));
+          if (parts[3] === 'accept') return send(200, await engine.accept(id, { expectedRevision: input.expectedRevision, expectedAttemptId: input.expectedAttemptId, expectedAttemptGeneration: input.expectedAttemptGeneration, expectedPreimageHash: input.expectedPreimageHash, expectedArtifactDigest: input.expectedArtifactDigest, reason: input.reason, actor, acknowledgeHostFailure: input.acknowledgeHostFailure }));
           if (parts[3] === 'freeze') return send(200, await engine.freeze(id, { expectedRevision: input.expectedRevision, actor }));
           if (parts[3] === 'abandon') return send(200, await engine.abandon(id, { expectedRevision: input.expectedRevision, reason: input.reason, evidence: input.evidence, actor }));
           if (parts[3] === 'resolve-unresolved') return send(200, engine.resolveUnresolved(id, { expectedRevision: input.expectedRevision, expectedAttemptId: input.expectedAttemptId, reason: input.reason, evidence: input.evidence, actor }));

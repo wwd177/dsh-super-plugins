@@ -10,7 +10,8 @@ import {
   sealCandidateAndDiff,
   storeGitPatch,
 } from './git-worktree.mjs';
-import { buildIsolatedTestEnv, killProcessTree, redactSecretsInBuffer, redactSecretsInText } from './core/src/process-isolation.mjs';
+import { buildIsolatedTestEnv, isSecretEnvEntry, killProcessTree, redactSecretsInBuffer, redactSecretsInText } from './core/src/process-isolation.mjs';
+import { buildPolyglotCacheEnv, prepareWorkspaceOverlayEnv, verifyPoolIntegrity } from './core/src/worktree-accel.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const outputLimit = 1024 * 1024;
@@ -328,7 +329,7 @@ function removeOwnedTempDir(dirPath) {
   } catch {}
 }
 
-async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, timeoutMs, evidenceDir, windowsVerbatimArguments = false }) {
+async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, toolchainRoots = [], timeoutMs, evidenceDir, windowsVerbatimArguments = false }) {
   let files = null;
   let descriptors = null;
   for (let attempt = 0; attempt < 8; attempt++) {
@@ -368,7 +369,7 @@ async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, t
   const rawBuffers = {};
   let output = null;
   try {
-    iso = buildSanitizedTestEnv(testTmpDir, { extraEnv });
+    iso = buildSanitizedTestEnv(testTmpDir, { extraEnv, toolchainRoots });
     const env = iso.env;
     await new Promise(resolve => {
       const child = spawn(exec, argv, {
@@ -448,13 +449,15 @@ async function runProcessWithEvidence({ label, exec, argv, cwd, extraEnv = {}, t
   return { code, signal, reason: reason ? redactSecretsInText(reason) : null, output, rawBuffers };
 }
 
-async function runNodeTest({ cwd, check, sourceStore, evidenceDir, filename }) {
+async function runNodeTest({ cwd, check, sourceStore, evidenceDir, filename, accelEnv = null }) {
   const script = sourceScript(sourceStore, check);
   const run = await runProcessWithEvidence({
     label: 'node-test',
     exec: process.execPath,
     argv: ['--input-type=commonjs', '-e', script, filename],
     cwd,
+    extraEnv: accelEnv?.extraEnv ?? {},
+    toolchainRoots: accelEnv?.prependPathDirs ?? [],
     timeoutMs: check.timeoutMs ?? 5000,
     evidenceDir,
   });
@@ -465,7 +468,7 @@ async function runNodeTest({ cwd, check, sourceStore, evidenceDir, filename }) {
   return evidence;
 }
 
-export async function runCommandTest({ cwd, check, evidenceDir }) {
+export async function runCommandTest({ cwd, check, evidenceDir, accelEnv = null }) {
   validateCommandTest(check);
   const cmd = check.command.trim().toLowerCase();
   const args = check.args ?? [];
@@ -475,7 +478,8 @@ export async function runCommandTest({ cwd, check, evidenceDir }) {
     exec: launch.exec,
     argv: launch.argv,
     cwd,
-    extraEnv: launch.extraEnv ?? {},
+    extraEnv: { ...(accelEnv?.extraEnv ?? {}), ...(launch.extraEnv ?? {}) },
+    toolchainRoots: accelEnv?.prependPathDirs ?? [],
     windowsVerbatimArguments: Boolean(launch.windowsVerbatimArguments),
     timeoutMs: check.timeoutMs ?? 30000,
     evidenceDir,
@@ -571,6 +575,10 @@ function findOutOfScopeWorkspaceFiles(cwd, writeScopes) {
         violations.push(`${childRel} (symlink)`);
         continue;
       }
+      if (st.isFile() && st.nlink !== 1n) {
+        violations.push(`${childRel} (hardlink nlink=${st.nlink})`);
+        continue;
+      }
       if (st.isDirectory()) {
         let realChild;
         try { realChild = fs.realpathSync(full); } catch { violations.push(`${childRel} (unresolvable directory link)`); continue; }
@@ -602,6 +610,9 @@ export async function verifyArtifacts({ task, sourceStore, evidenceDir, dataDir 
   const isWorktree = task.workspaceMode === 'git-worktree' && Boolean(task.attemptStartCommit);
   let gitMeta = null;
   let verifyExportDir = null;
+  let verifyOverlayDir = null;
+  let verifyPolyglotCache = null;
+  let sealed = null;
   const hasBehavioral = task.checks.some(isBehavioralCheck);
   const result = () => ({
     at: new Date().toISOString(),
@@ -618,7 +629,7 @@ export async function verifyArtifacts({ task, sourceStore, evidenceDir, dataDir 
   });
   try {
     let evalCwd = task.cwd;
-    let sealed = null;
+    let accelEnv = null;
     if (isWorktree) {
       try {
         sealed = await sealCandidateAndDiff({
@@ -632,11 +643,45 @@ export async function verifyArtifacts({ task, sourceStore, evidenceDir, dataDir 
         throw err;
       }
       if (!evidenceDir) throw new Error('git-worktree verification requires an attempt evidence directory');
-      verifyExportDir = path.join(evidenceDir, `verify-export-${randomUUID()}`);
-      await exportCandidateForTesting({ cwd: task.cwd, candidateCommit: sealed.candidateCommit, destDir: verifyExportDir });
+      const accel = task.accelerationStatus;
+      if (accel?.mode === 'ancestor-pool' && accel.poolDir && accel.poolHash) {
+        verifyPoolIntegrity(accel.poolDir, accel.poolHash);
+        const verifyShort = randomUUID().replace(/-/g, '').slice(0, 8);
+        verifyExportDir = path.join(accel.poolDir, `v-${verifyShort}`);
+        await exportCandidateForTesting({ cwd: task.cwd, candidateCommit: sealed.candidateCommit, destDir: verifyExportDir });
+        verifyOverlayDir = path.join(accel.poolDir, `ev-${verifyShort}`);
+        accelEnv = prepareWorkspaceOverlayEnv({
+          poolDir: accel.poolDir,
+          targetRootDir: verifyExportDir,
+          overlayDir: verifyOverlayDir,
+          workspaces: accel.workspaces ?? [],
+        });
+      } else {
+        verifyExportDir = path.join(evidenceDir, `verify-export-${randomUUID()}`);
+        await exportCandidateForTesting({ cwd: task.cwd, candidateCommit: sealed.candidateCommit, destDir: verifyExportDir });
+      }
       evalCwd = verifyExportDir;
     } else {
       assertWriteScopesClean(task, checks, 'pre-check');
+    }
+
+    if (dataDir && Array.isArray(task.accelerationStatus?.polyglotEcosystems) && task.accelerationStatus.polyglotEcosystems.length) {
+      verifyPolyglotCache = buildPolyglotCacheEnv({
+        dataDir,
+        attemptShortId: `v-${randomUUID().replace(/-/g, '').slice(0, 8)}`,
+        ecosystems: task.accelerationStatus.polyglotEcosystems,
+      });
+      accelEnv = {
+        extraEnv: { ...(accelEnv?.extraEnv ?? {}), ...(verifyPolyglotCache.env ?? {}) },
+        prependPathDirs: accelEnv?.prependPathDirs ?? [],
+      };
+    }
+    if (accelEnv?.extraEnv) {
+      for (const [k, v] of Object.entries(accelEnv.extraEnv)) {
+        if (isSecretEnvEntry(k, v)) {
+          throw Object.assign(new Error(`Secret env forbidden in verification env: ${k}`), { code: 'SECRET_ENV_FORBIDDEN' });
+        }
+      }
     }
 
     const checkedRecords = [];
@@ -654,8 +699,8 @@ export async function verifyArtifacts({ task, sourceStore, evidenceDir, dataDir 
       try {
         if (check.type === 'file_contains' && !bytes.toString('utf8').includes(check.value)) throw new Error(`Artifact does not contain required value: ${check.path}`);
         if (check.type === 'json_equals' && !jsonEqual(selectJson(parseJson(bytes.toString('utf8')), check.pointer), check.expected)) throw new Error(`JSON value does not equal expected: ${check.path}${check.pointer}`);
-        if (check.type === 'node_test') evidence = await runNodeTest({ cwd: evalCwd, check, sourceStore, evidenceDir, filename });
-        if (check.type === 'command_test') evidence = await runCommandTest({ cwd: evalCwd, check, evidenceDir });
+        if (check.type === 'node_test') evidence = await runNodeTest({ cwd: evalCwd, check, sourceStore, evidenceDir, filename, accelEnv });
+        if (check.type === 'command_test') evidence = await runCommandTest({ cwd: evalCwd, check, evidenceDir, accelEnv });
         if (record && (await hashArtifact(secureFile(evalCwd, check.path))).sha256 !== record.sha256) throw new Error('Artifact changed during verification');
       } catch (error) {
         const redactedErr = redactSecretsInText(error.message);
@@ -704,10 +749,25 @@ export async function verifyArtifacts({ task, sourceStore, evidenceDir, dataDir 
   } catch (error) {
     const safeMsg = redactSecretsInText(error.message);
     error.verification = { ...result(), status: 'failed', passed: false, error: safeMsg };
+    if (isWorktree && sealed && !/Artifact changed during verification|POOL_TAMPERED|SECRET_ENV_FORBIDDEN|CREDENTIAL_FILE_IN_CACHE/.test(error.message ?? '')) {
+      error.safeSealedCandidate = {
+        attemptStartCommit: sealed.attemptStartCommit,
+        candidateTree: sealed.candidateTree,
+        patchBuffer: sealed.patchBuffer,
+        patchSha256: sealed.patchSha256,
+        changedPaths: sealed.changedPaths,
+      };
+    }
     throw error;
   } finally {
     if (verifyExportDir && fs.existsSync(verifyExportDir)) {
       try { fs.rmSync(verifyExportDir, { recursive: true, force: true }); } catch {}
+    }
+    if (verifyOverlayDir && fs.existsSync(verifyOverlayDir)) {
+      try { fs.rmSync(verifyOverlayDir, { recursive: true, force: true }); } catch {}
+    }
+    if (verifyPolyglotCache?.attemptCacheDir && fs.existsSync(verifyPolyglotCache.attemptCacheDir)) {
+      try { fs.rmSync(verifyPolyglotCache.attemptCacheDir, { recursive: true, force: true }); } catch {}
     }
   }
 }

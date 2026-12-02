@@ -725,6 +725,7 @@ export function probeHostIsolationPosture({ dedicatedAccountEnvVar = 'SUPERAGENT
       ? 'Verification commands run under a dedicated low-privilege OS execution identity with strict env whitelist and output redaction.'
       : 'API credentials remain confined to adapter processes: verification and worktree service child processes inherit only whitelisted environment variables with isolated HOME/USERPROFILE/APPDATA/Git/npm configs and automatic output/retry secret redaction, while still executing under the same OS user identity (strong OS/kernel isolation requires a dedicated low-privilege OS account or container/VM).',
     processTreeCleanup: process.platform === 'win32' ? 'taskkill_tree' : 'process_group_sigkill',
+    dependencyAccelerationBoundary: 'Node ESM/CJS ancestor pool uses read-only pool manifest SHA-256 verification and NODE_OPTIONS/--import workspace resolution overlay (a dependency-routing layer, NOT an OS/kernel file-access sandbox); polyglot caches isolate target/venv build outputs outside worktrees and block credential files in shared CARGO_HOME.',
     toolchains,
     measuredAt: new Date().toISOString(),
   };

@@ -19,6 +19,7 @@ export function normalizeBudgetConfig(raw = {}) {
     maxInFlight: positiveIntOrNull(raw.maxInFlight, 'budget.maxInFlight'),
     maxTaskDurationMs: positiveIntOrNull(raw.maxTaskDurationMs, 'budget.maxTaskDurationMs'),
     maxTeamTokensSoft: positiveIntOrNull(raw.maxTeamTokensSoft, 'budget.maxTeamTokensSoft'),
+    maxTeamEscalations: positiveIntOrNull(raw.maxTeamEscalations, 'budget.maxTeamEscalations'),
     sameErrorBreakerThreshold: raw.sameErrorBreakerThreshold === null
       ? null
       : (raw.sameErrorBreakerThreshold === undefined
@@ -72,6 +73,8 @@ export class BudgetGuard {
       inFlightAttemptIds: [],
       usageByAttemptThread: {},
       totalTokens: 0,
+      escalationsUsed: 0,
+      taskEscalations: {},
       softLimitExceeded: false,
       inFlightExposureAtBreach: 0,
       frozenReason: null,
@@ -105,13 +108,12 @@ export class BudgetGuard {
     });
   }
 
-  peekReserveBlock(teamId) {
+  peekReserveBlock(teamId, { isEscalation = false, taskId = null, maxTaskEscalations = null } = {}) {
     if (!teamId) return { blocked: false };
     const ledger = this.store.budgetLedger?.(teamId);
     if (!ledger) return { blocked: false };
     const cfg = ledger.config ?? {};
-    const hasAnyLimit = Boolean(cfg.maxTeamAttempts || cfg.maxInFlight || cfg.maxTaskDurationMs || cfg.maxTeamTokensSoft || cfg.sameErrorBreakerThreshold);
-    if (!hasAnyLimit) return { blocked: false };
+    const hasAnyLimit = Boolean(cfg.maxTeamAttempts || cfg.maxInFlight || cfg.maxTaskDurationMs || cfg.maxTeamTokensSoft || cfg.maxTeamEscalations || cfg.sameErrorBreakerThreshold);
     if (ledger.frozenReason) {
       return {
         blocked: true,
@@ -120,6 +122,21 @@ export class BudgetGuard {
         message: `Team dispatch blocked by budget guard: ${ledger.frozenReason}`,
       };
     }
+    if (isEscalation && cfg.maxTeamEscalations && (ledger.escalationsUsed ?? 0) >= cfg.maxTeamEscalations) {
+      return {
+        blocked: true,
+        code: 'BUDGET_EXCEEDED_ESCALATIONS',
+        message: `Team escalation budget exhausted (${ledger.escalationsUsed ?? 0}/${cfg.maxTeamEscalations})`,
+      };
+    }
+    if (isEscalation && taskId && maxTaskEscalations != null && (ledger.taskEscalations?.[taskId] ?? 0) >= maxTaskEscalations) {
+      return {
+        blocked: true,
+        code: 'BUDGET_EXCEEDED_TASK_ESCALATIONS',
+        message: `Task escalation budget exhausted (${ledger.taskEscalations?.[taskId] ?? 0}/${maxTaskEscalations})`,
+      };
+    }
+    if (!hasAnyLimit) return { blocked: false };
     if (cfg.maxInFlight && ledger.inFlightAttemptIds.length >= cfg.maxInFlight) {
       return {
         blocked: true,
@@ -137,62 +154,94 @@ export class BudgetGuard {
     return { blocked: false };
   }
 
-  reserveAttempt(teamId, attemptId) {
+  /**
+   * 事务内原子预占执行槽位与可选模型升级名额，确保并发调度不会超发预算或重复升级。
+   */
+  reserveAttemptInTx(teamId, attemptId, { taskId = null, isEscalation = false, maxTaskEscalations = null, returnBlock = false } = {}) {
     if (!teamId) return { reserved: false, reason: 'no_team' };
-    const outcome = this.store.transaction(() => {
-      const ledger = this.store.budgetLedger(teamId);
-      if (!ledger) return { reservation: { reserved: false, enforced: false } };
-      const cfg = ledger.config ?? {};
-      const hasAnyLimit = Boolean(cfg.maxTeamAttempts || cfg.maxInFlight || cfg.maxTaskDurationMs || cfg.maxTeamTokensSoft || cfg.sameErrorBreakerThreshold);
-      if (!hasAnyLimit) return { reservation: { reserved: false, enforced: false } };
+    const existingLedger = this.store.budgetLedger(teamId);
+    const needLedger = Boolean(existingLedger || isEscalation || maxTaskEscalations != null);
+    if (!needLedger) return { reserved: false, enforced: false };
+    const ledger = existingLedger ?? this._defaultLedger(teamId);
+    ledger.escalationsUsed ??= 0;
+    ledger.taskEscalations ??= {};
+    const cfg = ledger.config ?? {};
+    const hasBudgetLimits = Boolean(cfg.maxTeamAttempts || cfg.maxInFlight || cfg.maxTaskDurationMs || cfg.maxTeamTokensSoft || cfg.maxTeamEscalations || cfg.sameErrorBreakerThreshold);
+    const hasEscalationLimits = Boolean(isEscalation && (cfg.maxTeamEscalations || maxTaskEscalations != null));
+    if (!hasBudgetLimits && !hasEscalationLimits) {
+      return { reserved: false, enforced: false };
+    }
 
-      if (ledger.frozenReason) {
-        return {
-          blockedError: Object.assign(new Error(`Team dispatch blocked by budget guard: ${ledger.frozenReason}`), {
-            code: 'BUDGET_FROZEN',
-            budgetReason: ledger.frozenReason,
-          }),
-        };
-      }
-      if (ledger.inFlightAttemptIds.includes(attemptId)) {
-        return { reservation: { reserved: true, idempotent: true, ledger } };
-      }
-      if (cfg.maxInFlight && ledger.inFlightAttemptIds.length >= cfg.maxInFlight) {
-        return {
-          blockedError: Object.assign(
-            new Error(`Team in-flight concurrency limit reached (${ledger.inFlightAttemptIds.length}/${cfg.maxInFlight})`),
-            { code: 'BUDGET_EXCEEDED_CONCURRENCY' },
-          ),
-        };
-      }
-      if (cfg.maxTeamAttempts && ledger.attemptsReserved >= cfg.maxTeamAttempts) {
-        ledger.frozenReason = 'budget_exceeded:attempts';
-        ledger.updatedAt = now();
-        this.store.saveBudgetLedger(ledger);
-        return {
-          blockedError: Object.assign(
-            new Error(`Team hard attempt budget exhausted (${ledger.attemptsReserved}/${cfg.maxTeamAttempts})`),
-            { code: 'BUDGET_EXCEEDED_ATTEMPTS' },
-          ),
-        };
-      }
+    const failOrReturn = err => {
+      if (returnBlock) return { reserved: false, blockedError: err };
+      throw err;
+    };
 
-      ledger.attemptsReserved += 1;
-      ledger.inFlightAttemptIds.push(attemptId);
+    if (ledger.frozenReason) {
+      return failOrReturn(Object.assign(new Error(`Team dispatch blocked by budget guard: ${ledger.frozenReason}`), {
+        code: 'BUDGET_FROZEN',
+        budgetReason: ledger.frozenReason,
+      }));
+    }
+    if (ledger.inFlightAttemptIds.includes(attemptId)) {
+      return { reserved: true, idempotent: true, ledger };
+    }
+    if (cfg.maxInFlight && ledger.inFlightAttemptIds.length >= cfg.maxInFlight) {
+      return failOrReturn(Object.assign(
+        new Error(`Team in-flight concurrency limit reached (${ledger.inFlightAttemptIds.length}/${cfg.maxInFlight})`),
+        { code: 'BUDGET_EXCEEDED_CONCURRENCY' },
+      ));
+    }
+    if (cfg.maxTeamAttempts && ledger.attemptsReserved >= cfg.maxTeamAttempts) {
+      ledger.frozenReason = 'budget_exceeded:attempts';
       ledger.updatedAt = now();
       this.store.saveBudgetLedger(ledger);
-      return {
-        reservation: {
-          reserved: true,
-          enforced: true,
-          attemptsReserved: ledger.attemptsReserved,
-          inFlightCount: ledger.inFlightAttemptIds.length,
-          maxTaskDurationMs: cfg.maxTaskDurationMs ?? null,
-        },
-      };
-    });
+      return failOrReturn(Object.assign(
+        new Error(`Team hard attempt budget exhausted (${ledger.attemptsReserved}/${cfg.maxTeamAttempts})`),
+        { code: 'BUDGET_EXCEEDED_ATTEMPTS' },
+      ));
+    }
+    if (isEscalation && cfg.maxTeamEscalations && ledger.escalationsUsed >= cfg.maxTeamEscalations) {
+      return failOrReturn(Object.assign(
+        new Error(`Team escalation budget exhausted (${ledger.escalationsUsed}/${cfg.maxTeamEscalations})`),
+        { code: 'BUDGET_EXCEEDED_ESCALATIONS' },
+      ));
+    }
+    if (isEscalation && taskId && maxTaskEscalations != null && (ledger.taskEscalations[taskId] ?? 0) >= maxTaskEscalations) {
+      return failOrReturn(Object.assign(
+        new Error(`Task escalation budget exhausted (${ledger.taskEscalations[taskId] ?? 0}/${maxTaskEscalations})`),
+        { code: 'BUDGET_EXCEEDED_TASK_ESCALATIONS' },
+      ));
+    }
+
+    if (hasBudgetLimits) {
+      ledger.attemptsReserved += 1;
+      ledger.inFlightAttemptIds.push(attemptId);
+    }
+    if (isEscalation) {
+      ledger.escalationsUsed += 1;
+      if (taskId) {
+        ledger.taskEscalations[taskId] = (ledger.taskEscalations[taskId] ?? 0) + 1;
+      }
+    }
+    ledger.updatedAt = now();
+    this.store.saveBudgetLedger(ledger);
+    return {
+      reserved: hasBudgetLimits,
+      enforced: hasBudgetLimits,
+      escalationReserved: isEscalation,
+      attemptsReserved: ledger.attemptsReserved,
+      inFlightCount: ledger.inFlightAttemptIds.length,
+      escalationsUsed: ledger.escalationsUsed,
+      maxTaskDurationMs: cfg.maxTaskDurationMs ?? null,
+    };
+  }
+
+  reserveAttempt(teamId, attemptId, opts = {}) {
+    if (!teamId) return { reserved: false, reason: 'no_team' };
+    const outcome = this.store.transaction(() => this.reserveAttemptInTx(teamId, attemptId, { ...opts, returnBlock: true }));
     if (outcome?.blockedError) throw outcome.blockedError;
-    return outcome.reservation;
+    return outcome;
   }
 
   releaseAttempt(teamId, attemptId) {

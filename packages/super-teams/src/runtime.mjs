@@ -418,6 +418,10 @@ export class DshSuperTeamsRuntime {
           ...(a.allowedRemoteRepos !== undefined ? { allowedRemoteRepos: a.allowedRemoteRepos } : {}),
           ...(a.contextSliceMode !== undefined ? { contextSliceMode: a.contextSliceMode } : {}),
           ...(a.strictContracts !== undefined ? { strictContracts: a.strictContracts } : {}),
+          ...(a.modelPolicy !== undefined ? { modelPolicy: a.modelPolicy } : {}),
+          ...(a.checkpointResume !== undefined ? { checkpointResume: a.checkpointResume } : {}),
+          ...(a.retryOnVerificationFailure !== undefined ? { retryOnVerificationFailure: a.retryOnVerificationFailure } : {}),
+          ...(a.worktreeAcceleration !== undefined ? { worktreeAcceleration: a.worktreeAcceleration } : {}),
           ...(a.action === 'prepare' ? { tasks: a.tasks } : {}),
           ...(caller.rootSessionId ? { sessionId: caller.rootSessionId } : {}),
         });
@@ -502,7 +506,7 @@ export class DshSuperTeamsRuntime {
       }
       if (a.action === 'candidate_approve') {
         if (!a.candidateId) throw new Error('candidateId is required');
-        return engine.approveCandidate(a.teamId, { candidateId: a.candidateId, purpose: a.purpose, branchName: a.branchName, targetRef: a.targetRef, actor, note: a.note, requireGoalPassed: a.requireGoalPassed });
+        return engine.approveCandidate(a.teamId, { candidateId: a.candidateId, purpose: a.purpose, branchName: a.branchName, targetRef: a.targetRef, expectedOldOid: a.expectedOldOid, actor, note: a.note, requireGoalPassed: a.requireGoalPassed });
       }
       if (a.action === 'approval_revoke') {
         if (!a.approvalId) throw new Error('approvalId is required');
@@ -510,7 +514,7 @@ export class DshSuperTeamsRuntime {
       }
       if (a.action === 'candidate_publish_local') {
         if (!a.candidateId || !a.approvalId) throw new Error('candidateId and approvalId are required');
-        return engine.publishCandidateLocal(a.teamId, { candidateId: a.candidateId, approvalId: a.approvalId, branchName: a.branchName, expectedOldOid: a.expectedOldOid });
+        return engine.publishCandidateLocal(a.teamId, { candidateId: a.candidateId, approvalId: a.approvalId, branchName: a.branchName, expectedOldOid: a.expectedOldOid, expectedFencingHash: a.expectedFencingHash });
       }
       if (a.action === 'publish_reconcile') return engine.reconcilePublishIntents(a.teamId);
       if (a.action === 'candidate_base_drift') {
@@ -699,6 +703,10 @@ export class DshSuperTeamsRuntime {
       if (a.action === 'accept') {
         const t = await engine.accept(id, {
           expectedRevision: a.expectedRevision,
+          expectedAttemptId: a.expectedAttemptId,
+          expectedAttemptGeneration: a.expectedAttemptGeneration,
+          expectedPreimageHash: a.expectedPreimageHash,
+          expectedArtifactDigest: a.expectedArtifactDigest,
           reason: a.reason,
           acknowledgeHostFailure: a.acknowledgeHostFailure === true,
           actor,

@@ -72,7 +72,7 @@ export function buildTeamList(teams,{cursor=0,limit=20,budgetBytes=16384}={}){
 
 export function buildInspection(task,{budgetBytes=16384}={}) {
   if(!Number.isSafeInteger(budgetBytes)||budgetBytes<1024||budgetBytes>65536)throw new Error('Invalid inspection budget');
-  const value=Object.fromEntries(['id','teamId','memberId','revision','state','control','dependsOn','attemptId','threadId','turnId','executionUnresolved','verification','acceptance','checks','resultFile','updatedAt','abandonment'].map(key=>[key,structuredClone(task[key]??null)]));
+  const value=Object.fromEntries(['id','teamId','memberId','revision','state','control','dependsOn','attemptId','attemptGeneration','attemptPreimageHash','artifactDigest','threadId','turnId','executionUnresolved','verification','acceptance','checks','resultFile','updatedAt','abandonment'].map(key=>[key,structuredClone(task[key]??null)]));
   value.snapshotId=task.snapshotId??task.acceptance?.snapshotId??'unknown';
   const guidance=recoveryGuidance(task);
   if(guidance)value.recovery=guidance;
@@ -118,7 +118,7 @@ export function buildInspection(task,{budgetBytes=16384}={}) {
   if(size(value)+32>budgetBytes&&value.execution.usage!==undefined){delete value.execution.usage;value.omittedFields.push('usage');}
   if(size(value)+32>budgetBytes&&value.recovery){value.recovery={kind:value.recovery.kind};value.omittedFields.push('recovery.details');}
   if(size(value)+32>budgetBytes&&value.budgetDetails){delete value.budgetDetails.budgetBreakdown;value.omittedFields.push('budgetDetails.budgetBreakdown');value.budgetDetails.evidence='/api/tasks/'+task.id;}
-  for(const key of ['unresolvedResolution','checks','goal','summary','error','resultFile','dependsOn','title','updatedAt','teamId','memberId','threadId','turnId','attemptId']){
+  for(const key of ['unresolvedResolution','checks','goal','summary','error','resultFile','dependsOn','title','updatedAt','teamId','memberId','attemptPreimageHash','artifactDigest','attemptGeneration','threadId','turnId','attemptId']){
     if(size(value)+32<=budgetBytes)break;
     delete value[key];value.omittedFields.push(key);
   }
@@ -128,6 +128,7 @@ export function buildInspection(task,{budgetBytes=16384}={}) {
     // At the smallest budget retain outcome, check failure, snapshot/pinning and
     // abandonment scope before optional identities or narrative metadata.
     delete value.control;delete value.executionUnresolved;
+    delete value.attemptGeneration;delete value.attemptPreimageHash;delete value.artifactDigest;
     delete value.recovery;
     value.omittedFields=[...new Set(value.omittedFields.filter(key=>['checks','acceptance.details','abandonment.details','verification.details'].includes(key)).concat('task.metadata'))];
     if(value.acceptance){delete value.acceptance.actor;delete value.acceptance.actorAssurance;value.acceptance.reason=value.acceptance.reason?text(value.acceptance.reason,40):null;}

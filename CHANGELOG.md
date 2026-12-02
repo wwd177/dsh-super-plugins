@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.22.0-dsh.1 (SuperAgent `1.27.0-dsh.1` / Super Teams `0.19.0-dsh.1` / Shared Core `0.21.0` / Installer Skill `1.6.0`)
+
+Completes Phase 2 reliability, transactional attempt fencing, safe checkpoint resumption, configurable cost-aware model routing, and Track C live-model single-variable ablation benchmarking:
+
+- **Shared Core `0.21.0` Fencing, Budget Commit, Routing & Worktree Accel (`attempt-fencing.mjs`, `budget-guard.mjs`, `model-routing.mjs`, `worktree-accel.mjs`, `delivery-service.mjs`, `git-worktree.mjs`)**:
+  - Adds transactional attempt fencing (`assertFencingMatch`, `attemptGeneration`, `attemptPreimageHash`, `artifactDigest`) and structured redacted failure classification (`<= 1500B`).
+  - Fixes `BudgetGuard.reserveAttemptInTx(..., { returnBlock: true })` so `frozenReason = 'budget_exceeded:attempts'` commits in SQLite before throwing `BUDGET_EXCEEDED_ATTEMPTS`, preventing budget counter loss and orphan worktree leaks.
+  - Adds configurable tiered model routing policy (`model-routing.mjs`) and dual-root `[workspaces, wt-pools]` worktree acceleration/cleanup helpers (`worktree-accel.mjs`).
+- **Engine Single-Tx Dispatch, Checkpoint Resume & Inspection Projection (`engine.mjs`, `verification.mjs`, `dsh-http.mjs`, `overview.mjs`, `definitions.mjs`, `runtime.mjs`, `dist/tool-schemas.mjs`)**:
+  - Combines dispatch candidate selection and budget attempt reservation inside a single SQLite transaction in `_pump`, guarantees `_cleanupAttemptTempDirs` in `_dispatch` `finally`, enforces `assertFencingMatch` + dual-root `[workspaces, wt-pools]` worktree cleanup across `accept` and `SESSION_UNAVAILABLE` abort paths, and fixes `retryOnVerificationFailure` team inheritance and paused-team `rework` resume (`control('resume')`).
+  - Projects `attemptGeneration`, `attemptPreimageHash`, and `artifactDigest` into `buildInspection` (`overview.mjs`), rebuilds zero-dependency `dist/tool-schemas.mjs`, and preserves the exact 8 top-level tools (`primaryToolSchemas`).
+- **Track C Live-Model Single-Variable Ablation (`docs/benchmarks/track-c-ablation-v0.22.0.md`)**:
+  - Evaluates `uniform_retry` vs `tiered_escalation` under strict single-variable control (`gpt-6.2-sol`, `tb1`–`tb6`, AB/BA rotation): `uniform_retry` passes **6/6 (100.0%)** (`11,557,244` tokens, `2597.1s`), while `tiered_escalation` passes **5/6 (83.3%)** (`9,434,679` tokens, **-28.0% worker tokens / -18.4% total tokens**, `2413.2s` / **-7.1% wall time**, with `tb3-queue-scheduler-dlq` hitting `tiered:arm_timeout` at `480.1s`; paired exact sign test `wins=0, losses=1, ties=5`, `two-sided p=1`).
+
 ## v0.21.0-dsh.1 (SuperAgent `1.26.0-dsh.1` / Super Teams `0.18.0-dsh.1` / Shared Core `0.20.0` / Installer Skill `1.5.0`)
 
 Completes Phase 1 reliability, progressive tool disclosure, safe contract-first context slicing, one-click preflight UX, and 3-track live blind benchmarking:

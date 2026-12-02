@@ -1,6 +1,6 @@
 {
   "name": "@local/dsh-superagent-menu",
-  "version": "1.26.0-dsh.1",
+  "version": "1.27.0-dsh.1",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -35,6 +35,6 @@
   },
   "meta": {
     "title": "SuperAgent 协作与交付",
-    "description": "SuperAgent 协作与交付（1.26.0-dsh.1）；统一执行协议与目标验收方法论，与内置 Super Teams 审阅工作台共用 Engine 0.21.0-dsh.1 / Shared Core 0.20.0 共享内核（ContractSpec V1 契约门禁与 contract-first 安全切片、渐进式动作目录 describe_action、拓扑路由 topology_assess、只读 preflight/doctor 诊断及凭据零继承隔离）。"
+    "description": "SuperAgent 协作与交付（1.27.0-dsh.1）；统一执行协议与目标验收方法论，与内置 Super Teams 审阅工作台共用 Engine 0.22.0-dsh.1 / Shared Core 0.21.0 共享内核（单事务 Fencing 与预算持久闭环、检查点安全续跑、可配置成本路由、ContractSpec V1 契约门禁、渐进式动作索引 describe_action、拓扑路由 topology_assess 及凭据零继承隔离）。"
   }
 }
