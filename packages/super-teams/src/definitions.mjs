@@ -1,5 +1,6 @@
 import * as z from 'zod/v4';
 import { execute as executeBoard } from './board/board.mjs';
+import { buildCompactTeamDescription } from './engine/core/src/action-registry.mjs';
 
 const short = z.string().trim().min(1).max(200);
 const list = z.array(z.string().trim().min(1).max(2000)).max(32).optional();
@@ -50,6 +51,8 @@ const planTaskSchema = z.object({
   difficulty: z.enum(['low', 'medium', 'high']).optional(),
   dependsOn: z.array(z.string()).optional(),
   checks: z.array(checkSchema).optional(),
+  contract: z.record(z.string(), z.unknown()).optional(),
+  contextSliceMode: z.enum(['default', 'contract-first']).optional(),
   ...schedulingFields,
 }).strict();
 
@@ -89,11 +92,16 @@ const primaryRawDefinitions = [
   ],
   [
     'engine_team',
-    'Manage durable SQLite-persisted teams, frozen goal criteria (R2), immutable delivery candidates & bound approvals (R3-R6), atomic local branch publish, read-only GitHub PR reconciliation (R7-R8), budget guards, repo probing, and remote PR delivery (v0.19) in the single engine store.',
+    buildCompactTeamDescription({ host: 'dsh' }),
     z.object({
-      action: z.enum(['prepare', 'create', 'list', 'overview', 'graph', 'accept_checked', 'merge_preview', 'merge_apply', 'criteria_get', 'criteria_preview', 'criteria_freeze', 'criteria_signoff', 'candidate_create', 'candidate_list', 'candidate_get', 'candidate_approve', 'approval_revoke', 'candidate_publish_local', 'publish_reconcile', 'candidate_base_drift', 'pr_reconcile', 'budget_get', 'budget_set', 'repo_probe', 'env_recipe_approve', 'security_posture', 'remote_push', 'remote_pr_create', 'remote_reconcile', 'remote_unknown_resolve', 'remote_event_ingest', 'remote_drift_resolve', 'rebind_session', 'pause', 'resume', 'cancel', 'archive', 'unarchive']),
+      action: z.enum(['prepare', 'create', 'list', 'overview', 'graph', 'accept_checked', 'merge_preview', 'merge_apply', 'criteria_get', 'criteria_preview', 'criteria_freeze', 'criteria_signoff', 'candidate_create', 'candidate_list', 'candidate_get', 'candidate_approve', 'approval_revoke', 'candidate_publish_local', 'publish_reconcile', 'candidate_base_drift', 'pr_reconcile', 'budget_get', 'budget_set', 'repo_probe', 'env_recipe_approve', 'security_posture', 'remote_push', 'remote_pr_create', 'remote_reconcile', 'remote_unknown_resolve', 'remote_event_ingest', 'remote_drift_resolve', 'topology_assess', 'describe_action', 'rebind_session', 'pause', 'resume', 'cancel', 'archive', 'unarchive']),
       teamId: z.string().optional(),
       sessionId: z.string().trim().min(1).max(180).optional(),
+      targetAction: z.string().min(1).max(120).optional(),
+      actionGroup: z.string().min(1).max(60).optional(),
+      topologyInput: z.record(z.string(), z.unknown()).optional(),
+      contextSliceMode: z.enum(['default', 'contract-first']).optional(),
+      strictContracts: z.boolean().optional(),
       requestId: z.string().optional(),
       name: z.string().optional(),
       goal: z.string().optional(),
@@ -162,7 +170,7 @@ const primaryRawDefinitions = [
   ],
   [
     'engine_submit',
-    'Submit one persistent task or integration revision task (via revisionOfCandidateId + affectedTaskIds on git-worktree teams) into engine.sqlite with stable requestId, difficulty, optional priority/writeScopes/autoAccept/maxRetries, dependencies, sources and objective checks.',
+    'Submit one persistent task or integration revision task (via revisionOfCandidateId + affectedTaskIds on git-worktree teams) into engine.sqlite with stable requestId, difficulty, optional priority/writeScopes/autoAccept/maxRetries/contract, dependencies, sources and objective checks.',
     z.object({
       requestId: z.string().min(1),
       title: z.string().min(1),
@@ -173,6 +181,8 @@ const primaryRawDefinitions = [
       dependsOn: z.array(z.string()).optional(),
       sourceIds: z.array(z.string()).optional(),
       checks: z.array(checkSchema).optional(),
+      contract: z.record(z.string(), z.unknown()).optional(),
+      contextSliceMode: z.enum(['default', 'contract-first']).optional(),
       revisionOfCandidateId: z.string().min(1).max(100).optional(),
       affectedTaskIds: z.array(z.string().min(1)).max(32).optional(),
       ...schedulingFields,

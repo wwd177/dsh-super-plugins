@@ -20,6 +20,8 @@ import { CORE_VERSION } from './core/src/core-version.mjs';
 import { DeliveryService } from './core/src/delivery-service.mjs';
 import { BudgetGuard, normalizeBudgetConfig } from './core/src/budget-guard.mjs';
 import { killProcessTree, redactSecretsInText } from './core/src/process-isolation.mjs';
+import { compileContractPacket, validateContractSpec, validateTeamContracts } from './core/src/contract-spec.mjs';
+import { assessTaskTopology } from './core/src/topology-router.mjs';
 
 const hash = value => createHash('sha256').update(value).digest('hex');
 const now = () => new Date().toISOString();
@@ -83,7 +85,7 @@ function canonical(value) {
   return value;
 }
 
-function taskInput({ title, goal, dependsOn = [], sourceIds = [], difficulty = 'medium', checks = [], priority, writeScopes, autoAccept, maxRetries, revisionOfCandidateId, affectedTaskIds }) {
+function taskInput({ title, goal, dependsOn = [], sourceIds = [], difficulty = 'medium', checks = [], priority, writeScopes, autoAccept, maxRetries, revisionOfCandidateId, affectedTaskIds, contract, contextSliceMode }) {
   if ([goal, title].some(value => typeof value !== 'string' || !value.trim())) throw new Error('requestId, title and goal are required');
   if (!['low', 'easy', 'medium', 'high', 'hard'].includes(difficulty)) throw new Error('Unsupported difficulty');
   if (!Array.isArray(dependsOn) || !Array.isArray(sourceIds) || !Array.isArray(checks)) throw new Error('Invalid task arrays');
@@ -122,6 +124,13 @@ function taskInput({ title, goal, dependsOn = [], sourceIds = [], difficulty = '
     if (!Number.isInteger(maxRetries) || maxRetries < 0 || maxRetries > 3) throw new Error('maxRetries must be an integer between 0 and 3');
     input.maxRetries = maxRetries;
   }
+  if (contextSliceMode !== undefined && contextSliceMode !== null) {
+    if (!['default', 'contract-first'].includes(contextSliceMode)) throw new Error('contextSliceMode must be "default" or "contract-first"');
+    input.contextSliceMode = contextSliceMode;
+  }
+  if (contract !== undefined && contract !== null) {
+    input.contract = validateContractSpec(contract, { writeScopes: input.writeScopes, checks: input.checks });
+  }
   return input;
 }
 function materializeInlineChecks(checks, contextStore) {
@@ -154,11 +163,11 @@ function newTask(input, team, id = randomUUID()) {
   }
   return task;
 }
-function teamPlan(tasks, members, globalContextStore = null) {
+function teamPlan(tasks, members, globalContextStore = null, { strictContracts = false } = {}) {
   if (!Array.isArray(tasks) || tasks.length > 24) throw new Error('Plan tasks must be an array of up to 24 tasks');
   const names = new Set(members.map(member => member.name));
   if (tasks.length && names.size !== members.length) throw new Error('Plan member names must be unique');
-  const allowed = new Set(['key', 'member', 'title', 'goal', 'dependsOn', 'difficulty', 'checks', 'priority', 'writeScopes', 'autoAccept', 'maxRetries']);
+  const allowed = new Set(['key', 'member', 'title', 'goal', 'dependsOn', 'difficulty', 'checks', 'priority', 'writeScopes', 'autoAccept', 'maxRetries', 'contract', 'contextSliceMode']);
   const dependencies = new Map();
   const plan = Array.from(tasks, entry => {
     if (!entry || typeof entry !== 'object' || Array.isArray(entry) || Object.keys(entry).some(key => !allowed.has(key))) throw new Error('Invalid plan task fields');
@@ -167,6 +176,9 @@ function teamPlan(tasks, members, globalContextStore = null) {
     if (dependencies.has(key)) throw new Error(`Duplicate plan task key: ${key}`);
     if (!names.has(member)) throw new Error(`Unknown plan task member for ${key}`);
     const input = taskInput(entry);
+    if (strictContracts) {
+      validateContractSpec(input.contract ?? null, { writeScopes: input.writeScopes, checks: input.checks, strictBehavioral: true });
+    }
     validateSources(input, globalContextStore, { allowInlineScript: true });
     if (new Set(input.dependsOn).size !== input.dependsOn.length) throw new Error(`Duplicate plan dependency for ${key}`);
     dependencies.set(key, input.dependsOn);
@@ -182,6 +194,9 @@ function teamPlan(tasks, members, globalContextStore = null) {
     visiting.delete(key); done.add(key);
   }
   for (const key of dependencies.keys()) visit(key);
+  if (plan.some(item => item.contract)) {
+    validateTeamContracts(plan);
+  }
   return plan;
 }
 
@@ -360,12 +375,26 @@ export class Engine extends EventEmitter {
     team.revision++; team.updatedAt = now(); this.store.saveTeam(team);
     this.emit('change', { teamId: team.id, revision: team.revision, type, control: team.control });
   }
-  createTeam({ requestId, name, goal, members, tasks, sessionId, workspaceMode = 'isolated', repoPath, budget, allowedRemoteRepos }) {
+  assessTopology(input = {}) {
+    this._ready();
+    const payload = input && typeof input === 'object' ? input : {};
+    return assessTaskTopology({
+      ...payload,
+      maxConcurrent: payload.maxConcurrent ?? payload.maxInFlight ?? this.maxConcurrent,
+    });
+  }
+  createTeam({ requestId, name, goal, members, tasks, sessionId, workspaceMode = 'isolated', repoPath, budget, allowedRemoteRepos, contextSliceMode, strictContracts }) {
     this._ready();
     if ([requestId, name, goal].some(value => typeof value !== 'string' || !value.trim())) throw new Error('Team requestId, name and goal are required');
     if (name.length > 200 || goal.length > 16000) throw new Error('Team name or goal exceeds the supported length');
     if (sessionId !== undefined && sessionId !== null && (typeof sessionId !== 'string' || !sessionId.trim() || sessionId.length > 180)) throw new Error('Invalid sessionId');
     if (!['isolated', 'git-worktree'].includes(workspaceMode)) throw new Error('workspaceMode must be "isolated" or "git-worktree"');
+    if (contextSliceMode !== undefined && contextSliceMode !== null && !['default', 'contract-first'].includes(contextSliceMode)) {
+      throw new Error('contextSliceMode must be "default" or "contract-first"');
+    }
+    if (strictContracts !== undefined && strictContracts !== null && typeof strictContracts !== 'boolean') {
+      throw new Error('strictContracts must be boolean');
+    }
     let normalizedBudget = null;
     if (budget !== undefined && budget !== null) normalizedBudget = normalizeBudgetConfig(budget);
     let cleanAllowedRepos = null;
@@ -386,11 +415,13 @@ export class Engine extends EventEmitter {
       members: members.map(({ name, role, responsibility }) => ({ name, role, responsibility })),
       ...(workspaceMode === 'git-worktree' ? { workspaceMode, repoPath: gitRepo.repoPath } : {}),
     };
-    const plan = tasks === undefined ? undefined : teamPlan(tasks, input.members, this.contextStore);
+    const plan = tasks === undefined ? undefined : teamPlan(tasks, input.members, this.contextStore, { strictContracts: strictContracts === true });
     const fingerprint = hash(JSON.stringify(canonical({
       ...(plan === undefined ? input : { ...input, tasks: plan }),
       ...(normalizedBudget ? { budget: normalizedBudget } : {}),
       ...(cleanAllowedRepos ? { allowedRemoteRepos: cleanAllowedRepos } : {}),
+      ...(contextSliceMode !== undefined && contextSliceMode !== null ? { contextSliceMode } : {}),
+      ...(strictContracts !== undefined && strictContracts !== null ? { strictContracts } : {}),
     })));
     const prior = this.store.teamRequest(requestId);
     if (prior) {
@@ -405,6 +436,8 @@ export class Engine extends EventEmitter {
       ...(gitRepo ? { workspaceMode: 'git-worktree', repoPath: gitRepo.repoPath, baseCommit: gitRepo.baseCommit, baseBranch: gitRepo.baseBranch } : { workspaceMode: 'isolated' }),
       ...(cleanAllowedRepos ? { allowedRemoteRepos: cleanAllowedRepos } : {}),
       ...(cleanSessionId ? { sessionId: cleanSessionId } : {}),
+      ...(contextSliceMode !== undefined && contextSliceMode !== null ? { contextSliceMode } : {}),
+      ...(strictContracts !== undefined && strictContracts !== null ? { strictContracts } : {}),
       members: input.members.map(member => ({ id: randomUUID(), ...member })),
       control: 'pause',
       revision: 1,
@@ -578,44 +611,66 @@ export class Engine extends EventEmitter {
       Object.assign(input, { teamId, memberId });
     }
     const fingerprint = hash(JSON.stringify(canonical(input)));
-    const prior = this.store.request(requestId);
-    if (prior) { if (prior.fingerprint !== fingerprint) throw new Error('requestId already used with different parameters'); return this.get(prior.taskId); }
-    if (team?.control === 'cancel') throw new Error('Cancelled teams cannot accept new tasks');
-    if (input.revisionOfCandidateId) {
-      if (!team || team.workspaceMode !== 'git-worktree') throw new Error('revisionOfCandidateId requires a workspaceMode="git-worktree" team');
-      const parentCand = this.store.candidate(input.revisionOfCandidateId);
-      if (!parentCand || parentCand.teamId !== team.id) throw new Error(`Parent candidate not found in team: ${input.revisionOfCandidateId}`);
+    const quickPrior = this.store.request(requestId);
+    if (quickPrior) {
+      if (quickPrior.fingerprint !== fingerprint) throw new Error('requestId already used with different parameters');
+      return this.get(quickPrior.taskId);
     }
-    for (const id of input.dependsOn) if (this._task(id).teamId !== teamId) throw new Error('Dependencies must belong to the same team or legacy scope');
     const targetContext = this._contextForTask(input);
     if (input.checks.some(c => c.type === 'node_test' && typeof c.testScript === 'string')) {
       input.checks = materializeInlineChecks(input.checks, targetContext);
     }
     validateSources(input, targetContext);
-    const task = newTask(input, team);
-    const cleanTaskSession = cleanSessionId(sessionId);
-    const cleanTeamSession = cleanSessionId(team?.sessionId);
-    if (team) {
-      if (cleanTaskSession && cleanTaskSession !== cleanTeamSession) {
+
+    const outcome = this.store.transaction(() => {
+      const prior = this.store.request(requestId);
+      if (prior) {
+        if (prior.fingerprint !== fingerprint) throw new Error('requestId already used with different parameters');
+        return { existingTaskId: prior.taskId };
+      }
+      const liveTeam = teamId !== undefined ? this._team(teamId) : null;
+      if (liveTeam?.control === 'cancel') throw new Error('Cancelled teams cannot accept new tasks');
+      if (liveTeam?.strictContracts) {
+        validateContractSpec(input.contract ?? null, { writeScopes: input.writeScopes, checks: input.checks, strictBehavioral: true });
+      }
+      if (input.revisionOfCandidateId) {
+        if (!liveTeam || liveTeam.workspaceMode !== 'git-worktree') throw new Error('revisionOfCandidateId requires a workspaceMode="git-worktree" team');
+        const parentCand = this.store.candidate(input.revisionOfCandidateId);
+        if (!parentCand || parentCand.teamId !== liveTeam.id) throw new Error(`Parent candidate not found in team: ${input.revisionOfCandidateId}`);
+      }
+      for (const id of input.dependsOn) if (this._task(id).teamId !== teamId) throw new Error('Dependencies must belong to the same team or legacy scope');
+      const task = newTask(input, liveTeam);
+      const cleanTaskSession = cleanSessionId(sessionId);
+      const cleanTeamSession = cleanSessionId(liveTeam?.sessionId);
+      if (liveTeam) {
+        if (cleanTaskSession && cleanTaskSession !== cleanTeamSession) {
+          task.sessionId = cleanTaskSession;
+          task.sessionBinding = 'explicit';
+        } else {
+          task.sessionId = null;
+          task.sessionBinding = 'inherit';
+        }
+        const activeTeamTasks = this.store.teamTasks(teamId).filter(t => !['cancelled', 'abandoned'].includes(t.state));
+        if (task.contract || activeTeamTasks.some(t => t.contract)) {
+          validateTeamContracts([...activeTeamTasks, task]);
+        }
+        if (this.nativeCoordinator?.list(teamId).some(binding => binding.role === 'member' && binding.memberId === memberId)) {
+          task.executionKind = 'native';
+        }
+      } else if (cleanTaskSession) {
         task.sessionId = cleanTaskSession;
         task.sessionBinding = 'explicit';
       } else {
-        task.sessionId = null;
-        task.sessionBinding = 'inherit';
+        task.sessionBinding = 'unbound';
       }
-    } else if (cleanTaskSession) {
-      task.sessionId = cleanTaskSession;
-      task.sessionBinding = 'explicit';
-    } else {
-      task.sessionBinding = 'unbound';
-    }
-    if (teamId && this.nativeCoordinator?.list(teamId).some(binding => binding.role === 'member' && binding.memberId === memberId)) task.executionKind = 'native';
-    const change = this.store.transaction(() => {
       this.store.addRequest(requestId, fingerprint, task.id);
-      return this._writeChange(task, 'submitted-to-queue');
+      const change = this._writeChange(task, 'submitted-to-queue');
+      return { task, change };
     });
-    this.emit('change', change);
-    return clone(task);
+
+    if (outcome.existingTaskId) return this.get(outcome.existingTaskId);
+    this.emit('change', outcome.change);
+    return clone(outcome.task);
   }
   list() {
     this._ready();
@@ -838,12 +893,21 @@ export class Engine extends EventEmitter {
         const priorFailureBlock = priorFailureItems.length ? `\nPrior verification failures to fix:\n${bounded(priorFailureItems.join('\n'), 1200).text}` : '';
         const safeReworkFeedback = task.reworkFeedback ? redactSecretsInText(task.reworkFeedback) : '';
         const reworkSection = safeReworkFeedback ? `\n\nREWORK FEEDBACK FROM REVIEWER (Revision #${task.reworkCount ?? 1})\nAddress every item below carefully in this new attempt workspace:\n${safeReworkFeedback}${priorFailureBlock}\nEND REWORK FEEDBACK\n` : '';
-        const requiredSections = [{ id: 'team', text: assignment }, { id: 'write-scopes', text: scopeSection }, ...dependencyContext.sections, { id: 'rework', text: reworkSection }, { id: 'checks', text: acceptance }].filter(section => section.text);
+        const requiredSections = [
+          { id: 'team', text: assignment },
+          { id: 'write-scopes', text: scopeSection },
+          ...(task.contract ? [{ id: 'contract', text: compileContractPacket(task.contract, { checks: task.checks }) }] : []),
+          ...dependencyContext.sections,
+          { id: 'rework', text: reworkSection },
+          { id: 'checks', text: acceptance },
+        ].filter(section => section.text);
+        const sliceMode = task.contextSliceMode ?? team?.contextSliceMode ?? 'default';
+        const optionalDocumentCapBytes = sliceMode === 'contract-first' && task.contract ? 512 : null;
         // The fixed materialization schema permits an exact budget preflight
         // before creating directories. Budget failures must not create a new
         // orphan workspace on every scheduler poll.
         const plannedManifest = sourceIds.length ? { version: 1, root: 'context-sources', sources: sourceIds.map(id => ({ ...registeredSources.find(source => source.id === id), path: `context-sources/${id}.txt` })) } : undefined;
-        const plannedPacket = context.buildPacket({ goal, requiredSections, sourceIds, budgetBytes: this.packetBudgetBytes, manifest: plannedManifest });
+        const plannedPacket = context.buildPacket({ goal, requiredSections, sourceIds, budgetBytes: this.packetBudgetBytes, manifest: plannedManifest, optionalDocumentCapBytes });
         const attemptId = randomUUID();
         const relative = path.join('workspaces', task.id, attemptId);
         const cwd = path.join(this.dataDir, relative);
@@ -900,7 +964,7 @@ export class Engine extends EventEmitter {
         const dependencyManifest = await this._materializeDependencies(dependencyContext, cwd);
         if (dependencyContext.snapshots.length) engineMaterializedDirs.push('dependencies');
         this._assertDependencyBindings(task, dependencyContext.versions);
-        const packet = contextManifest ? context.buildPacket({ goal, requiredSections, sourceIds, budgetBytes: this.packetBudgetBytes, manifest: contextManifest }) : plannedPacket;
+        const packet = contextManifest ? context.buildPacket({ goal, requiredSections, sourceIds, budgetBytes: this.packetBudgetBytes, manifest: contextManifest, optionalDocumentCapBytes }) : plannedPacket;
         let budgetReservation = null;
         if (task.teamId && this.budgetGuard) {
           budgetReservation = this.budgetGuard.reserveAttempt(task.teamId, attemptId);

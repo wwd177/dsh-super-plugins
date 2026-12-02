@@ -9,3 +9,6 @@ export * from './src/budget-guard.mjs';
 export * from './src/remote-delivery.mjs';
 export * from './src/env-recipe.mjs';
 export * from './src/bench-harness.mjs';
+export * from './src/contract-spec.mjs';
+export * from './src/topology-router.mjs';
+export * from './src/action-registry.mjs';

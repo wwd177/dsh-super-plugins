@@ -31,5 +31,5 @@ do
   fi
 done
 
-echo "[ERROR] Neither Node.js (>=22) nor DeepSeek Harness executable was found. Install Node.js >=22 or set DSH_INSTALL_DIR." >&2
+echo "[ERROR] Neither Node.js (>=22) nor DeepSeek Harness executable was found. Install Node.js >=22 or set DSH_INSTALL_DIR, then re-run with --preflight --json to inspect environment readiness." >&2
 exit 1

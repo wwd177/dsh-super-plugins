@@ -12,9 +12,9 @@
 
 | 组件 | 包名与版本 | 核心职责 |
 | --- | --- | --- |
-| **SuperAgent 协作与交付** | `@local/dsh-superagent-menu` (`1.25.4-dsh.1`) | 对外统一为 **SuperAgent** 产品执行协议：目标拆解、原话必达门禁（R2）、证据选路、多语言行为测试与 Git Worktree 集成方法论；内置 3 套技能与聊天「＋」入口 |
-| **Super Teams 审阅工作台与共享内核** | `@local/dsh-super-teams` (`0.17.4-dsh.1`) | 搭载与 Codex 字节级锁定的共享内核 `engine-core 0.19.3`（Engine `0.20.4-dsh.1`）：完成凭据零继承隔离与输出脱敏、空选集拦截、基线边界封口与干净发行包验收，提供多波次完整性交付门禁、环境隔离与长路径兜底及多聊天防漂移 |
-| **AI 智能体专用安装 Skill** | [`dsh-super-plugins-installer`](skills/dsh-super-plugins-installer/SKILL.md) (`1.4.0`) | 供其他 AI 智能体自动完成全平台检测、SQLite 守护锁序列化安装、备份、单入口自包含安装、多配置引用保护卸载与逐文件 SHA-256 校验 |
+| **SuperAgent 协作与交付** | `@local/dsh-superagent-menu` (`1.26.0-dsh.1`) | 对外统一为 **SuperAgent** 产品执行协议：目标拆解、契约驱动调度与拓扑选路、原话必达门禁（R2）、证据选路、多语言行为测试与 Git Worktree 集成方法论；内置 3 套技能与聊天「＋」入口 |
+| **Super Teams 审阅工作台与共享内核** | `@local/dsh-super-teams` (`0.18.0-dsh.1`) | 搭载与 Codex 字节级锁定的共享内核 `engine-core 0.20.0`（Engine `0.21.0-dsh.1`）：新增 `ContractSpec V1` 偏序契约、Safe Context Slicing（`contract-first`）、8 工具渐进式动作索引（`describe_action` / `topology_assess`）、跨宿主共用 UI 状态层，保留凭据零继承隔离与干净发行包验收 |
+| **AI 智能体专用安装 Skill** | [`dsh-super-plugins-installer`](skills/dsh-super-plugins-installer/SKILL.md) (`1.5.0`) | 供其他 AI 智能体自动完成只读 `-Preflight` / `-Doctor` 检测、SQLite 守护锁序列化安装、备份、单入口自包含安装、多配置引用保护卸载与逐文件 SHA-256 校验 |
 
 ---
 
@@ -99,7 +99,7 @@ node ./scripts/verify-clean-package.mjs
 
 > **完整备份警告（切勿只复制 `engine.sqlite`）**：`engine.sqlite` 仅保存团队与任务元数据及哈希索引；真实已验收交付快照、Git 补丁、登记来源与任务工作区分别存放在同目录的 `artifact-snapshots/`、`git-patches/`、`context/` 与 `attempts/` 中。备份或迁移数据时，请先退出 DeepSeek Harness，再**完整复制整个 `~/.dsh/profiles/<profile>/plugin-data/dsh-super-teams/` 目录**（包含 `engine.sqlite` 及 `-wal`/`-shm` 与全部子目录），仅复制单个 SQLite 文件会丢失所有交付文件。
 >
-> **安全与基准透明说明**：每次安装会自动在 `~/.dsh/profile-backups/dsh-super-plugins/` 生成独立回滚快照，绝不触碰 `.credentials.yaml`、`.env` 或其他已装插件。候选安装、构建与行为测试子进程通过环境变量白名单剥离宿主 `*_API_KEY`/`*_TOKEN`/`*_SECRET` 等凭据并在证据文件与重工上下文中自动脱敏（`[REDACTED_SECRET]`），但仍在当前用户操作系统权限下运行、不构成内核级沙箱。外部仓库真模型双盲基准结果与方法学详见最新基准报告 [`docs/benchmarks/live-benchmark-v0.20.1.md`](docs/benchmarks/live-benchmark-v0.20.1.md)；仓库内置 [`tests/v0200-env-bench-parity.test.mjs`](tests/v0200-env-bench-parity.test.mjs) 的 18 次（`6×3`）基准回归使用确定性夹具验证评测管线与精确符号检验逻辑。当前实机回归运行于 Windows，macOS/Linux 逻辑与进程出生检查已按 POSIX 实现并备齐脚本，尚待在 macOS/Linux 实机跑通；CI 参考工作流模板位于 [`docs/ci-workflow.example.yml`](docs/ci-workflow.example.yml)。
+> **安全与基准透明说明**：每次安装会自动在 `~/.dsh/profile-backups/dsh-super-plugins/` 生成独立回滚快照，绝不触碰 `.credentials.yaml`、`.env` 或其他已装插件（支持纯只读 `--preflight` / `--doctor` 诊断）。候选安装、构建与行为测试子进程通过环境变量白名单剥离宿主 `*_API_KEY`/`*_TOKEN`/`*_SECRET` 等凭据并在证据文件与重工上下文中自动脱敏（`[REDACTED_SECRET]`），但仍在当前用户操作系统权限下运行、不构成内核级沙箱。三赛道外部仓库真模型双盲基准结果与方法学详见最新基准报告 [`docs/benchmarks/live-benchmark-v0.21.0.md`](docs/benchmarks/live-benchmark-v0.21.0.md)；仓库内置 [`tests/v0200-env-bench-parity.test.mjs`](tests/v0200-env-bench-parity.test.mjs) 的 18 次（`6×3`）基准回归使用确定性夹具验证评测管线与精确符号检验逻辑，[`tests/v0210-phase1-contracts-registry-ux.test.mjs`](tests/v0210-phase1-contracts-registry-ux.test.mjs) 验收 Phase 1 契约切片与工具瘦身行为。当前实机回归运行于 Windows，macOS/Linux 逻辑与进程出生检查已按 POSIX 实现并备齐脚本，尚待在 macOS/Linux 实机跑通；本地一键门禁 `npm run ci:local` 与 CI 参考工作流模板位于 [`docs/ci-workflow.example.yml`](docs/ci-workflow.example.yml)。
 
 ## 开源许可
 

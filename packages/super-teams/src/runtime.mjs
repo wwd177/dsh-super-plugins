@@ -10,6 +10,7 @@ import { analyzeTaskGraph, serializeTaskGraph } from './engine/scheduler.mjs';
 import { createDshEngineRouter } from './engine/dsh-http.mjs';
 import { ENGINE_VERSION } from './engine/version.mjs';
 import { primaryToolSchemas, legacyToolSchemas, toolSchemas, parseToolInput, executeStandaloneBoard } from '../dist/tool-schemas.mjs';
+import { describeAction, listActionCatalog, validateActionPayload } from './engine/core/src/action-registry.mjs';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 export const isEngineReference = value => typeof value === 'string' && (value.startsWith('engine:') || UUID_RE.test(value));
@@ -391,11 +392,14 @@ export class DshSuperTeamsRuntime {
     }
 
     if (name === 'engine_team') {
-      if (a.attentionOnly !== undefined && a.action !== 'overview') {
-        throw new Error('attentionOnly requires action=overview');
+      validateActionPayload(a.action, a, { host: 'dsh' });
+      if (a.action === 'describe_action') {
+        return a.targetAction
+          ? describeAction(a.targetAction, { host: 'dsh' })
+          : listActionCatalog({ host: 'dsh', group: a.actionGroup ?? null });
       }
-      if (a.tasks !== undefined && a.action !== 'prepare') {
-        throw new Error('Use action=prepare to create a team with tasks');
+      if (a.action === 'topology_assess') {
+        return engine.assessTopology(a.topologyInput ?? { goal: a.goal, tasks: a.tasks, maxInFlight: a.maxInFlight });
       }
       if (a.action === 'list') {
         if (a.teamId !== undefined) throw new Error('Use action=overview for a specific team');
@@ -412,6 +416,8 @@ export class DshSuperTeamsRuntime {
           ...(a.repoPath !== undefined ? { repoPath: a.repoPath } : {}),
           ...(a.budget !== undefined ? { budget: a.budget } : {}),
           ...(a.allowedRemoteRepos !== undefined ? { allowedRemoteRepos: a.allowedRemoteRepos } : {}),
+          ...(a.contextSliceMode !== undefined ? { contextSliceMode: a.contextSliceMode } : {}),
+          ...(a.strictContracts !== undefined ? { strictContracts: a.strictContracts } : {}),
           ...(a.action === 'prepare' ? { tasks: a.tasks } : {}),
           ...(caller.rootSessionId ? { sessionId: caller.rootSessionId } : {}),
         });

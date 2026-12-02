@@ -1,13 +1,15 @@
 {
-  "coreVersion": "0.19.3",
-  "protocol": "superagent-delivery-v0.19",
-  "fileCount": 12,
-  "bundleSha256": "e755867bda36c9d006fa5e8a9e3b68e2b966daffaa4d1ff2c4218d1e1d22acaa",
+  "coreVersion": "0.20.0",
+  "protocol": "superagent-delivery-v0.20",
+  "fileCount": 15,
+  "bundleSha256": "26e4294235d0b56b9ea54cde468635041950423ccc2c9acbbc5b7933392aeec3",
   "files": {
-    "index.mjs": "bc0eedfe32e88ccd04346010ae4495e762de4a69a838149ea4e64d16fa161ffb",
+    "index.mjs": "14f6fc1772a70ac5b9412b9fb25c580532953775fbdc989b3cf1d6d438056fba",
+    "src/action-registry.mjs": "b3f79273980a2ce54e5fd194cd4eb74981bad5721872b5990925d4a46bacc8f1",
     "src/bench-harness.mjs": "1fb9e3a787c533e2fb8ffdf757298cc1e9fed86a73edb1c6913f3a1b60710a23",
     "src/budget-guard.mjs": "f74804ef0ccb7b732f5f10feac72a7b5bfb8d2df5aa6e5d5d92c154a312f9a05",
-    "src/core-version.mjs": "7c3b79db1474543baf9f07f0d438b1f7f47a8abcbf0365ade56072bd0af8b5a2",
+    "src/contract-spec.mjs": "30919f8ea26ee72c8987f723715522f5437d4e268a665bd429d0798231583062",
+    "src/core-version.mjs": "2c8f72eb4907e285de99af00e525e5104292e324941c7eeefa5d03d1ab704e3d",
     "src/delivery-candidate.mjs": "8a7d4e378a6c098b82f9fff92b5fbf2cd9cdfc410f82f194c03cd25bdebe6287",
     "src/delivery-service.mjs": "b69e074a717463cf37d2062b63ec4e1672de57e52632b0acb834b156af2079f3",
     "src/env-recipe.mjs": "400f3c32ecd17c9c2217766a039e1e5a28d6fb9363c7da5910ec6564e48579dd",
@@ -15,6 +17,7 @@
     "src/github-readonly.mjs": "7bc6689ce2fee693cf7fad73aa5d7689a31c5232ff0f5ba0fb29aad44c46c9a8",
     "src/goal-criteria.mjs": "e0a769201a8a54ce5dcf52c62fd707de6c37a7c5d108fdfd1251f16a70e0ff9d",
     "src/process-isolation.mjs": "26184230175854612a4d2495cc0cc434ca867efec72f1baf5908ad97de709363",
-    "src/remote-delivery.mjs": "3947d7562b662ed3e7adecf804cda3b76ae90855b81f53cc8e50af66ce74e1b4"
+    "src/remote-delivery.mjs": "3947d7562b662ed3e7adecf804cda3b76ae90855b81f53cc8e50af66ce74e1b4",
+    "src/topology-router.mjs": "f61c66b196c40a75bbdba8349135dec4679b9d9c7bb0ad1beb7a74b16d4fa5a0"
   }
 }

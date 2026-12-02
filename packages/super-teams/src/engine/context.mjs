@@ -201,7 +201,7 @@ export class ContextStore {
     return { id, text, offset: start, nextOffset: end < data.length ? end : null, totalBytes: data.length, sha256: metadata.sha256 };
   }
 
-  buildPacket({ goal, sourceIds = [], budgetBytes = 16384, manifest, requiredSections = [] }) {
+  buildPacket({ goal, sourceIds = [], budgetBytes = 16384, manifest, requiredSections = [], optionalDocumentCapBytes = null }) {
     string(goal, 'goal'); integer(budgetBytes, 'budgetBytes');
     if(!Array.isArray(requiredSections))throw new TypeError('requiredSections must be an array');
     const sectionIds=new Set();
@@ -237,14 +237,16 @@ export class ContextStore {
     if(requiredBytes>budgetBytes)throw new ContextBudgetError({budgetBytes,requiredBytes,budgetBreakdown:breakdown});
     // Allocate optional bytes fairly. Explicit logs favor the tail; documents retain prefixes.
     const optional = sources.map((source, index) => ({ ...source, index })).filter(source => !source.metadata.critical);
+    const hasDocCap = Number.isInteger(optionalDocumentCapBytes) && optionalDocumentCapBytes >= 0;
     for (let position = 0; position < optional.length; position++) {
       const source = optional[position];
       const available = Math.floor((budgetBytes - size(render())) / (optional.length - position));
       const target=budgetBytes-available*(optional.length-position-1);
-      selections[source.index]=selectSource(source.data,source.data.length,source.metadata.kind);
+      const maxSourceLen = hasDocCap && source.metadata.kind !== 'ruling' ? Math.min(source.data.length, optionalDocumentCapBytes) : source.data.length;
+      selections[source.index]=selectSource(source.data,maxSourceLen,source.metadata.kind);
       if(size(render())<=target)continue;
       selections[source.index]=selectSource(source.data,0,source.metadata.kind);
-      let low = 0, high = Math.min(source.data.length, available + 32);
+      let low = 0, high = Math.min(maxSourceLen, available + 32);
       // Metadata digit/status changes count toward the actual serialized packet budget.
       while (low < high) {
         const candidate = Math.ceil((low + high) / 2);

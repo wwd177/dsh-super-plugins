@@ -14,63 +14,38 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ['22', '24']
     runs-on: ${{ matrix.os }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Setup Node.js 22
+      - name: Setup Node.js ${{ matrix.node }}
         uses: actions/setup-node@v4
         with:
-          node-version: '22'
+          node-version: ${{ matrix.node }}
 
-      - name: Privacy and portability audit
+      - name: Verify clean isolated package, cold-start 8-tool MCP schema, and mock-CLI install/preflight/doctor/uninstall lifecycle
+        run: node ./scripts/ci-local-gate.mjs
+
+      - name: Verify release manifest parity when SHA256SUMS.json exists
         shell: bash
         run: |
-          node -e '
-            const fs = require("node:fs");
-            const path = require("node:path");
-            const forbidden = [
-              new RegExp("\\u0077\\u0077f17", "i"),
-              new RegExp("Codex" + "Workspace", "i"),
-              new RegExp("\\u0046:\\\\\\\\", "i"),
-              new RegExp("\\u0046:/", "i"),
-            ];
-            function walk(dir) {
-              for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-                if (entry.name === ".git" || entry.name === "node_modules") continue;
-                const full = path.join(dir, entry.name);
-                if (entry.isDirectory()) walk(full);
-                else if (entry.isFile()) {
-                  const text = fs.readFileSync(full, "utf8");
-                  for (const re of forbidden) {
-                    if (re.test(text)) throw new Error(`Portability leak in ${full}: ${re}`);
-                  }
-                }
-              }
-            }
-            walk(".");
-            console.log("Privacy & portability audit passed.");
-          '
+          if [ -f SHA256SUMS.json ]; then
+            node ./scripts/verify-release-manifest.mjs --repo .
+          else
+            echo "Working tree checkout without committed SHA256SUMS.json; manifest parity runs against packaged artifacts."
+          fi
 
-      - name: Run full test suites
-        run: npm test
-
-      - name: Clean package isolation smoke (no monorepo root node_modules)
-        run: node ./scripts/verify-clean-package.mjs --repo .
-
-      - name: Verify release manifest parity & install/uninstall smoke when DSH CLI is present
+      - name: Optional real DSH CLI probe when installed
         shell: bash
         run: |
-          node ./scripts/verify-release-manifest.mjs --repo .
           if command -v dsh >/dev/null 2>&1; then
             TMP_DSH=$(mktemp -d)
             dsh plugin --profile desktop list
-            node ./scripts/install.mjs --dsh-home "$TMP_DSH" --profile desktop --json
-            node ./scripts/install.mjs --verify --dsh-home "$TMP_DSH" --profile desktop --json
-            node ./scripts/install.mjs --uninstall --dsh-home "$TMP_DSH" --profile desktop --json
+            node ./scripts/install.mjs --preflight --dsh-home "$TMP_DSH" --profile desktop --json || true
             rm -rf "$TMP_DSH"
           else
-            echo "DSH CLI not installed in CI runner; skipping live CLI smoke."
+            echo "DSH CLI not installed in CI runner; mock-CLI lifecycle already verified in ci-local-gate."
           fi

@@ -1,14 +1,14 @@
 ---
 name: dsh-super-plugins-installer
 metadata:
-  version: 1.4.0
+  version: 1.5.0
   targets: DeepSeek Harness (>=0.2.0-rc.1 <0.3.0-0)
-description: Install, upgrade, verify, or uninstall the SuperAgent (@local/dsh-superagent-menu) and Super Teams (@local/dsh-super-teams) plugins plus their 4 companion skills into DeepSeek Harness on Windows, macOS, or Linux. Use whenever a user asks an AI agent to install, update, repair, check, or remove SuperAgent / Super Teams / dsh-super-plugins for DeepSeek Harness.
+description: Install, preflight, diagnose, upgrade, verify, or uninstall the SuperAgent (@local/dsh-superagent-menu) and Super Teams (@local/dsh-super-teams) plugins plus their 4 companion skills into DeepSeek Harness on Windows, macOS, or Linux. Use whenever a user asks an AI agent to install, update, repair, check, or remove SuperAgent / Super Teams / dsh-super-plugins for DeepSeek Harness.
 ---
 
 # DeepSeek Harness · SuperAgent & Super Teams Installer Skill
 
-Follow this deterministic, non-destructive playbook to install **both** plugins (`@local/dsh-superagent-menu` `1.25.4-dsh.1` and `@local/dsh-super-teams` `0.17.4-dsh.1`, powered by locked shared `engine-core 0.19.3` / SQLite WAL Engine `0.20.4-dsh.1`) and their **4 companion skills** (`superagent-workflow`, `workflow-quality`, `development-handoff`, `super-teams`) into a user's local **DeepSeek Harness** (`0.2.x`) installation on **Windows, macOS, or Linux**.
+Follow this deterministic, non-destructive playbook to preflight, install, diagnose, verify, or cleanly uninstall **both** plugins (`@local/dsh-superagent-menu` `1.26.0-dsh.1` and `@local/dsh-super-teams` `0.18.0-dsh.1`, powered by locked shared `engine-core 0.20.0` / SQLite WAL Engine `0.21.0-dsh.1`) and their **4 companion skills** (`superagent-workflow`, `workflow-quality`, `development-handoff`, `super-teams`) into a user's local **DeepSeek Harness** (`0.2.x`) installation on **Windows, macOS, or Linux**.
 
 ## Mandatory Safety Guardrails
 
@@ -35,15 +35,15 @@ Check where `scripts/install.mjs` is located before cloning anything:
      ```
    - Verify that `<REPO_ROOT>/packages/superagent/package.json`, `<REPO_ROOT>/packages/super-teams/package.json`, and `<REPO_ROOT>/scripts/install.mjs` all exist before continuing.
 
-### Step 2: Pre-Flight Host & Profile Check
+### Step 2: Read-Only Pre-Flight Host & Profile Check
 
-Verify that DeepSeek Harness has been initialized on this machine:
+Run the 100% read-only preflight check first (creates zero directories, lockfiles, or temp files):
 
-- Default `DSH_HOME` is `~/.dsh` (`%USERPROFILE%\.dsh` on Windows, `$HOME/.dsh` on macOS/Linux) unless `$DSH_HOME` is set or the user specifies another directory.
-- Default profile is `desktop` (`<dshHome>/profiles/desktop/package.json`).
-- **If `<dshHome>/profiles/desktop/package.json` does not exist**:
-  - Check whether DeepSeek Harness is installed in a non-standard location (see [Platform Paths & Custom Locations](references/platform-paths.md)).
-  - Tell the user to launch DeepSeek Harness Desktop once so it initializes `~/.dsh/profiles/desktop`, then resume Step 3.
+- **Windows**: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Preflight -Json`
+- **macOS / Linux**: `sh ./install.sh --preflight --json`
+- **Direct Node (`>=22.13.0`)**: `node ./scripts/install.mjs --preflight --json`
+
+Check `readyToInstall: true` (if `false`, inspect `remediations` — e.g. launch DeepSeek Harness Desktop once to initialize `<dshHome>/profiles/<profile>/package.json`). Never fabricate or pre-create missing profiles on the user's behalf when DeepSeek Harness itself has not been initialized.
 
 ### Step 3: Run the Self-Contained Installer (`--json`)
 
@@ -66,29 +66,32 @@ Run from `<REPO_ROOT>` and capture the JSON output:
 
 Confirm the JSON response contains `"ok": true`. If `"ok": false` or non-zero exit code occurs, consult [Troubleshooting & Rollback](references/troubleshooting.md) instead of improvising manual edits to `pnpm-lock.yaml`.
 
-### Step 4: Mandatory Post-Install Verification
+### Step 4: Mandatory Post-Install Verification & Read-Only Doctor
 
-Immediately run the non-destructive verifier and parse its JSON output:
+Immediately run the non-destructive verifier and full doctor diagnostic:
 
 - **Windows**:
   ```powershell
   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Verify -Json
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -Doctor -Json
   ```
 - **macOS / Linux**:
   ```bash
   sh ./install.sh --verify --json
+  sh ./install.sh --doctor --json
   ```
 
-Verify all 3 conditions from the JSON output before declaring success:
+Verify all 4 conditions from the JSON output before declaring success:
 1. `"ok": true`
 2. Both `@local/dsh-superagent-menu` and `@local/dsh-super-teams` appear in `"plugins"` with self-contained specs (`link:` / `file:`) pointing inside `<dshHome>/local-packages/dsh-super-plugins`.
 3. `"skills"` lists all 4 skills (`superagent-workflow`, `workflow-quality`, `development-handoff`, `super-teams`) verified against SHA-256 locks.
+4. `"installedCore"` reports `"ok": true` and `"coreVersion": "0.20.0"`.
 
 ### Step 5: Clean Up Temporary Clone & Report to User
 
 1. If you created a temporary `git clone` directory in Step 1, remove that temporary directory now (the installed plugins and skills inside `~/.dsh` are 100% self-contained and do not depend on the checkout directory).
 2. Report concisely to the user:
-   - **Installed components**: `SuperAgent 1.25.4-dsh.1`, `Super Teams 0.17.4-dsh.1` (Shared Core `0.19.3` / SQLite WAL `Engine 0.20.4-dsh.1`), and 4 verified skills.
+   - **Installed components**: `SuperAgent 1.26.0-dsh.1`, `Super Teams 0.18.0-dsh.1` (Shared Core `0.20.0` / SQLite WAL `Engine 0.21.0-dsh.1`), and 4 verified skills.
    - **Backup directory**: Path from `"backup"` in Step 3's JSON output.
    - **Next action required from user**: **Restart DeepSeek Harness once** to load the new plugins and right-sidebar「团队工作台」(Team Workbench), then type `/superagent-workflow` or click `+` → `SuperAgent 团队工作台` in any chat session.
 

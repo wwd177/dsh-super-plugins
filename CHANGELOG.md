@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.21.0-dsh.1 (SuperAgent `1.26.0-dsh.1` / Super Teams `0.18.0-dsh.1` / Shared Core `0.20.0` / Installer Skill `1.5.0`)
+
+Completes Phase 1 reliability, progressive tool disclosure, safe contract-first context slicing, one-click preflight UX, and 3-track live blind benchmarking:
+
+- **Shared Core `0.20.0` ContractSpec V1 & Topology Routing (`contract-spec.mjs`, `topology-router.mjs`, `action-registry.mjs`, `ui/delivery-panel-shared.js`, `sync-core.mjs`)**:
+  - Adds structured `ContractSpec V1` static + cross-task partial-order validation (`A -> B -> C` supported cleanly; concurrent same-file exports and unordered read-before/concurrent-write conflicts blocked fail-closed; `strictContracts` rejects shallow `file_exists`-only checks).
+  - Adds deterministic `assessTaskTopology` (`direct-single`, `lean-pipeline`, `multi-worker-dag`) respecting disjoint write scopes, contract slicing, context byte estimates, and `maxConcurrent` fallback.
+  - Consolidates all 40/41 host actions into `ActionRegistry` with compact `engine_team` schema summaries, `describe_action` progressive disclosure, host capability isolation (`rebind_session` gated to `dsh`), and backward-compatible payload checks.
+  - Extracts pure candidate/goal/governance UI helpers into `delivery-panel-shared.js` synced byte-for-byte with SHA-256 locks and symlink/junction verification (`sync-core.mjs --check`).
+- **Engine Contract Serialization, Safe Slicing & Tool Bundle (`engine.mjs`, `context.mjs`, `definitions.mjs`, `runtime.mjs`, `dsh-http.mjs`, `dist/tool-schemas.mjs`)**:
+  - Wraps task `submit()` contract/graph verification inside SQLite `BEGIN IMMEDIATE` transactions.
+  - Adds `contextSliceMode: "contract-first"`, capping non-critical `kind: "document"` excerpts at 512 UTF-8 bytes while preserving `critical: true` and `kind: "ruling"` verbatim (`CONTEXT_BUDGET_EXCEEDED` on critical overflow).
+  - Keeps exact 8 top-level tools (`primaryToolSchemas`) bundled zero-dep in `dist/tool-schemas.mjs` with `POST /api/topology/assess` and `/delivery-panel-shared.js` workbench routes.
+- **One-Click UX, CI Gates & 3-Track Benchmark (`scripts/install.mjs`, `scripts/ci-local-gate.mjs`, `docs/ci-workflow.example.yml`, `docs/benchmarks/live-benchmark-v0.21.0.md`)**:
+  - Adds strictly read-only `--preflight` and `--doctor` modes across `install.mjs`, `install.ps1`, and `install.sh` reading real on-disk installed versions and auditing links before any write.
+  - Adds reproducible `npm run ci:local` (`scripts/ci-local-gate.mjs`), upgrades `docs/ci-workflow.example.yml`, and records honest 3-track live-model benchmark findings at [`docs/benchmarks/live-benchmark-v0.21.0.md`](docs/benchmarks/live-benchmark-v0.21.0.md).
+
 ## v0.20.4-dsh.1 (SuperAgent `1.25.4-dsh.1` / Super Teams `0.17.4-dsh.1` / Shared Core `0.19.3` / Installer Skill `1.4.0`)
 
 Completes Phase 0 security boundary isolation, baseline edge-case closures, documentation drift prevention, and clean-package verification across both hosts:

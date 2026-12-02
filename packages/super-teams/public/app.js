@@ -1,4 +1,11 @@
 import { fetchDelivery } from './delivery-download.js';
+import {
+  splitGoalLines as v19SplitGoalLines,
+  parseCriteriaLines as v19ParseCriteriaLines,
+  reconcileCandidateSelection,
+  formatCandidateLabel,
+  formatGovernanceSummary,
+} from './delivery-panel-shared.js';
 
 function resolveDefaultApiBase() {
   if (typeof location === 'undefined') return '';
@@ -99,27 +106,6 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
   let lastSecurityPosture = null, lastRefusals = null;
   const v19Draft = teamId => { if (!v19Drafts.has(teamId)) v19Drafts.set(teamId, {}); return v19Drafts.get(teamId); };
   const v19FmtErr = err => (err ? ((err.code ? `[${err.code}] ` : '') + (err.message || String(err))) : '未知错误');
-  const v19SplitGoalLines = goal => {
-    const parts = String(goal || '').split(/[。！？\r\n]+/).map(s => s.trim()).filter(Boolean);
-    return parts.length ? parts.join('\n') : '完成目标验收条文';
-  };
-  const v19ParseCriteriaLines = (text, tasks = []) => {
-    const list = Array.isArray(tasks) ? tasks : [];
-    const preferred = list.filter(t => ['accepted', 'checked', 'submitted', 'running', 'queued'].includes(t.state));
-    const pool = preferred.length ? preferred : list;
-    return String(text || '').split(/\r?\n/).map(s => s.trim()).filter(Boolean).map((line, idx) => {
-      const m = /^\[(?:signoff|人工签认|人工)\]\s*(.+)$/i.exec(line);
-      if (m) return { id: `c-${idx + 1}`, requirementText: m[1].trim(), mandatory: true, verificationMode: 'human_signoff', signoffRole: 'maintainer' };
-      const tm = /^\[task:([^\]]+)\]\s*(.+)$/i.exec(line);
-      if (tm) return { id: `c-${idx + 1}`, requirementText: tm[2].trim(), mandatory: true, verificationMode: 'check', taskId: tm[1].trim() };
-      if (pool.length) {
-        const byText = pool.find(t => (t.title && line.includes(t.title)) || (t.goal && t.goal.includes(line)));
-        const bound = byText || pool[idx % pool.length];
-        return { id: `c-${idx + 1}`, requirementText: line, mandatory: true, verificationMode: 'check', taskId: bound.id };
-      }
-      return { id: `c-${idx + 1}`, requirementText: line, mandatory: true, verificationMode: 'human_signoff', signoffRole: 'maintainer' };
-    });
-  };
   const v19SetCardStatus = (box, msg, isError = false) => {
     if (!box) return;
     box.textContent = msg || '';
@@ -133,16 +119,9 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
     const statusEl = node('p', '', 'hint'); statusEl.dataset.v19Status = 'governance'; statusEl.hidden = true;
     const draft = v19Draft(team.id);
     const b = team.budget || {}; const cfg = b.config || {};
-    const usedTokens = Number(b.totalTokens || 0);
-    const softLimit = cfg.maxTeamTokensSoft ? Number(cfg.maxTeamTokensSoft) : null;
-    const pct = softLimit ? Math.min(100, Math.round((usedTokens / softLimit) * 100)) : 0;
+    const { softLimit, pct, summaryParts } = formatGovernanceSummary(b);
     const budgetRow = node('div', undefined, 'v19-subpanel');
     budgetRow.style.borderTop = 'none'; budgetRow.style.paddingTop = '0'; budgetRow.style.marginTop = '0';
-    const summaryParts = [
-      `Tokens ${usedTokens.toLocaleString()}${softLimit ? ` / ${softLimit.toLocaleString()} (软上限 ${pct}%)` : ' (未设软上限)'}`,
-      `尝试次数 ${Number(b.attemptsUsed || 0)}${cfg.maxTeamAttempts ? ` / ${cfg.maxTeamAttempts}` : ''}`,
-      ...(cfg.maxTaskDurationMs ? [`单任务上限 ${Math.round(cfg.maxTaskDurationMs / 1000)}s`] : []),
-    ];
     budgetRow.append(node('p', summaryParts.join(' · '), 'meta'));
     if (softLimit) {
       const bar = node('div', undefined, 'v19-progress');
@@ -257,15 +236,18 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
     const statusEl = node('p', '', 'hint'); statusEl.dataset.v19Status = 'delivery'; statusEl.hidden = true;
     const draft = v19Draft(team.id);
     const cands = Array.isArray(team.candidates) ? team.candidates : [];
-    const prevCandCount = knownCandidateCountByTeam.get(team.id);
-    let selCandId = selectedCandidateByTeam.get(team.id);
-    if (!cands.some(c => c.id === selCandId) || (prevCandCount !== undefined && cands.length > prevCandCount)) {
-      selCandId = cands.at(-1)?.id || '';
-      if (selCandId) selectedCandidateByTeam.set(team.id, selCandId); else selectedCandidateByTeam.delete(team.id);
-      selectedApprovalByTeam.delete(team.id);
-    }
-    knownCandidateCountByTeam.set(team.id, cands.length);
-    const cand = cands.find(c => c.id === selCandId) || null;
+    const reconciled = reconcileCandidateSelection({
+      candidates: cands,
+      currentCandidateId: selectedCandidateByTeam.get(team.id) || '',
+      previousCandidateCount: knownCandidateCountByTeam.get(team.id),
+      currentApprovalId: selectedApprovalByTeam.get(team.id) || '',
+      approvals: team.approvals,
+    });
+    let selCandId = reconciled.selectedCandidateId;
+    if (selCandId) selectedCandidateByTeam.set(team.id, selCandId); else selectedCandidateByTeam.delete(team.id);
+    if (reconciled.selectedApprovalId) selectedApprovalByTeam.set(team.id, reconciled.selectedApprovalId); else selectedApprovalByTeam.delete(team.id);
+    knownCandidateCountByTeam.set(team.id, reconciled.candidateCount);
+    const cand = reconciled.candidate;
 
     const critSec = node('div', undefined, 'v19-subpanel'); critSec.style.borderTop = 'none'; critSec.style.marginTop = '0'; critSec.style.paddingTop = '0';
     critSec.append(node('h4', '1. 目标原话门禁冻结与具名人工签认'));
@@ -335,7 +317,7 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
       const candSel = document.createElement('select'); candSel.dataset.v19CandidateSelect = '1'; candSel.dataset.action = 'select-candidate';
       cands.forEach((item, idx) => {
         const o = document.createElement('option'); o.value = item.id;
-        o.textContent = `C${idx + 1} · ${item.id} · ${item.status}${item.assemblyMode ? ` (${item.assemblyMode})` : ''}`;
+        o.textContent = formatCandidateLabel(item, idx);
         candSel.append(o);
       });
       candSel.value = selCandId;
@@ -385,10 +367,8 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
         const brIn = document.createElement('input'); brIn.type = 'text'; brIn.dataset.v19Branch = '1';
         brIn.value = draft.branchName ?? mergeInput?.value ?? ''; brIn.placeholder = '留空按默认分支名';
         brIn.addEventListener('input', () => { draft.branchName = brIn.value; if (mergeInput) mergeInput.value = brIn.value; }); brWrap.append(brIn);
-        const allApps = Array.isArray(team.approvals) ? team.approvals : [];
-        const validApps = allApps.filter(a => a.candidateId === cand.id && !a.revokedAt);
-        let selAppId = selectedApprovalByTeam.get(team.id) || '';
-        if (!validApps.some(a => a.id === selAppId)) { selAppId = ''; selectedApprovalByTeam.delete(team.id); }
+        const validApps = reconciled.validApprovals;
+        let selAppId = reconciled.selectedApprovalId;
         const appWrap = node('label', undefined, 'v19-field'); appWrap.append(node('span', `当前候选绑定批准（仅显示属于 ${cand.id} 的有效批准）`));
         const appSel = document.createElement('select'); appSel.dataset.v19ApprovalSelect = '1';
         const emptyOpt = document.createElement('option'); emptyOpt.value = ''; emptyOpt.textContent = validApps.length ? '选择一条有效批准…' : '无绑定批准（需点击“批准当前候选”）';

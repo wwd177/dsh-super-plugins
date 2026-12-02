@@ -10,9 +10,10 @@ import { fileURLToPath } from 'node:url';
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(SCRIPT_DIR, '..');
 
-const ENGINE_VERSION = '0.20.4-dsh.1';
-const SUPERAGENT_VERSION = '1.25.4-dsh.1';
-const SUPER_TEAMS_VERSION = '0.17.4-dsh.1';
+const ENGINE_VERSION = '0.21.0-dsh.1';
+const SUPERAGENT_VERSION = '1.26.0-dsh.1';
+const SUPER_TEAMS_VERSION = '0.18.0-dsh.1';
+const EXPECTED_CORE_VERSION = '0.20.0';
 
 const PLUGIN_NAMES = ['@local/dsh-superagent-menu', '@local/dsh-super-teams'];
 const SKILL_ENTRIES = [
@@ -36,6 +37,8 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--verify') opts.mode = 'verify';
+    else if (arg === '--preflight') opts.mode = 'preflight';
+    else if (arg === '--doctor') opts.mode = 'doctor';
     else if (arg === '--uninstall') opts.mode = 'uninstall';
     else if (arg === '--install') opts.mode = 'install';
     else if (arg === '--purge-data') opts.purgeData = true;
@@ -54,7 +57,9 @@ function parseArgs(argv) {
         '',
         'Modes:',
         '  --install              Install or upgrade SuperAgent + Super Teams + 4 skills (default)',
+        '  --preflight            Read-only pre-install readiness audit (never creates or modifies files)',
         '  --verify               Verify existing installation integrity without modifying files',
+        '  --doctor               Read-only combined readiness, installation, and Shared Core diagnostic',
         '  --uninstall            Remove SuperAgent + Super Teams plugins and 4 skills cleanly',
         '',
         'Options:',
@@ -78,6 +83,15 @@ function parseArgs(argv) {
 
 function sha256File(filePath) {
   return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+}
+
+function readJsonSafe(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  try {
+    return JSON.parse(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    return null;
+  }
 }
 
 function findOnPath(binNames) {
@@ -448,6 +462,288 @@ function assertProtectedUnchanged(protectedList) {
   }
 }
 
+function findNearestExistingAncestor(targetPath) {
+  let cur = path.resolve(targetPath);
+  while (true) {
+    try {
+      const st = fs.lstatSync(cur);
+      return { ancestor: cur, exists: true, lstat: st };
+    } catch (err) {
+      if (err.code !== 'ENOENT') throw err;
+    }
+    const parent = path.dirname(cur);
+    if (parent === cur) return { ancestor: cur, exists: false, lstat: null };
+    cur = parent;
+  }
+}
+
+function inspectPathNoLinks(targetPath, label) {
+  const resolved = path.resolve(targetPath);
+  const root = path.parse(resolved).root;
+  const rel = path.relative(root, resolved);
+  let cur = root;
+  for (const seg of rel.split(path.sep).filter(Boolean)) {
+    cur = path.join(cur, seg);
+    let st;
+    try {
+      st = fs.lstatSync(cur);
+    } catch (err) {
+      if (err.code === 'ENOENT') return { exists: false, safe: true, checkedUpTo: cur };
+      return { exists: true, safe: false, error: `Cannot inspect ${label} (${cur}): ${err.message}` };
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return { exists: true, safe: false, error: `${label} contains a symlink or non-directory at ${cur}` };
+    }
+    if (process.platform === 'win32') {
+      const real = fs.realpathSync(cur);
+      if (real.toLowerCase() !== path.resolve(cur).toLowerCase()) {
+        return { exists: true, safe: false, error: `${label} traverses a Windows directory junction at ${cur} -> ${real}` };
+      }
+    }
+  }
+  return { exists: true, safe: true, resolved };
+}
+
+function verifyCoreLockInRoot(coreDir) {
+  const lockPath = path.join(coreDir, 'core-lock.json');
+  if (!fs.existsSync(lockPath)) {
+    return { ok: false, error: `Missing core-lock.json in ${coreDir}` };
+  }
+  const lock = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+  const files = lock.files || {};
+  for (const [rel, expectedSha] of Object.entries(files)) {
+    const target = path.join(coreDir, rel);
+    if (!fs.existsSync(target) || fs.lstatSync(target).isSymbolicLink()) {
+      return { ok: false, error: `Missing or symlinked core file: ${rel}` };
+    }
+    const actualSha = sha256File(target);
+    if (actualSha !== expectedSha) {
+      return { ok: false, error: `SHA-256 mismatch in core/${rel}` };
+    }
+  }
+  const digestInput = Object.keys(files).sort().map(k => `${k}:${files[k]}\n`).join('');
+  const computedBundleSha = crypto.createHash('sha256').update(Buffer.from(digestInput, 'utf8')).digest('hex');
+  if (computedBundleSha !== lock.bundleSha256) {
+    return { ok: false, error: `bundleSha256 mismatch (expected ${lock.bundleSha256}, computed ${computedBundleSha})` };
+  }
+  return {
+    ok: true,
+    coreVersion: lock.coreVersion,
+    protocol: lock.protocol,
+    fileCount: Object.keys(files).length,
+    bundleSha256: lock.bundleSha256,
+  };
+}
+
+/**
+ * 纯只读安装前就绪预检：绝不创建 dshHome、profile、锁文件或任何临时文件。
+ */
+export function runPreflight(opts) {
+  const dshHome = path.resolve(opts.dshHome);
+  const profile = opts.profile;
+  const remediations = [];
+  const checks = {};
+
+  const nodeParts = process.versions.node.split('.').map(Number);
+  const nodeOk = nodeParts[0] > 22 || (nodeParts[0] === 22 && nodeParts[1] >= 13);
+  checks.runtime = {
+    ok: nodeOk,
+    nodeVersion: process.versions.node,
+    isElectronAsNode: Boolean(process.versions.electron),
+    platform: process.platform,
+    arch: process.arch,
+  };
+  if (!nodeOk) remediations.push('Upgrade Node.js to >=22.13.0 or invoke via DeepSeek Harness bundled Electron runtime (./install.ps1 or ./install.sh).');
+
+  let sourceRoot = null;
+  try {
+    sourceRoot = resolvePackageSourceRoot();
+    const repoCore = verifyCoreLockInRoot(path.join(sourceRoot, 'super-teams', 'src', 'engine', 'core'));
+    checks.packageSource = { ok: repoCore.ok, sourceRoot, core: repoCore };
+    if (!repoCore.ok) remediations.push(`Repair repository package source: ${repoCore.error}`);
+  } catch (err) {
+    checks.packageSource = { ok: false, error: err.message };
+    remediations.push(`Ensure superagent and super-teams package directories exist under ${REPO_ROOT}.`);
+  }
+
+  try {
+    const cliPath = resolveDshCli(opts);
+    checks.dshCli = { ok: true, path: cliPath };
+  } catch (err) {
+    checks.dshCli = { ok: false, error: err.message };
+    remediations.push('Launch/install DeepSeek Harness or supply --dsh-install-dir <dir> / --dsh-cli <path>.');
+  }
+
+  const dshHomeExists = fs.existsSync(dshHome);
+  const dshHomeLinkAudit = dshHomeExists ? inspectPathNoLinks(dshHome, 'dshHome') : inspectPathNoLinks(path.dirname(dshHome), 'dshHome parent');
+  const nearest = findNearestExistingAncestor(dshHome);
+  let writable = false;
+  if (nearest.exists) {
+    try {
+      fs.accessSync(nearest.ancestor, fs.constants.W_OK);
+      writable = true;
+    } catch {
+      writable = false;
+    }
+  }
+  checks.dshHome = {
+    ok: dshHomeExists && dshHomeLinkAudit.safe && writable,
+    path: dshHome,
+    exists: dshHomeExists,
+    linkSafe: dshHomeLinkAudit.safe,
+    nearestExistingAncestor: nearest.ancestor,
+    writable,
+    ...(dshHomeLinkAudit.error ? { error: dshHomeLinkAudit.error } : {}),
+  };
+  if (!dshHomeExists) {
+    remediations.push(`dshHome (${dshHome}) does not exist yet; open DeepSeek Harness once to initialize your profile.`);
+  } else if (!dshHomeLinkAudit.safe) {
+    remediations.push(dshHomeLinkAudit.error);
+  } else if (!writable) {
+    remediations.push(`Grant write permissions to ${nearest.ancestor}.`);
+  }
+
+  const profileManifestPath = path.join(dshHome, 'profiles', profile, 'package.json');
+  const profileExists = dshHomeExists && fs.existsSync(profileManifestPath);
+  checks.profile = {
+    ok: profileExists,
+    profile,
+    manifestPath: profileManifestPath,
+    exists: profileExists,
+  };
+  if (dshHomeExists && !profileExists) {
+    remediations.push(`Profile "${profile}" missing (${profileManifestPath}). Open DeepSeek Harness Desktop once to initialize this profile.`);
+  }
+
+  let lockActive = false;
+  let lockHolder = null;
+  if (dshHomeExists) {
+    const lockPath = path.join(dshHome, '.dsh-super-plugins.lock');
+    try {
+      const lst = fs.lstatSync(lockPath);
+      if (lst.isSymbolicLink()) {
+        lockActive = true;
+        lockHolder = { warning: 'Unsafe lock symlink present', path: lockPath };
+      } else {
+        const parsed = JSON.parse(fs.readFileSync(lockPath, 'utf8'));
+        if (parsed && Number.isInteger(parsed.pid) && isPidAlive(parsed.pid)) {
+          lockActive = true;
+          lockHolder = { pid: parsed.pid, mode: parsed.mode ?? 'unknown', profile: parsed.profile ?? 'unknown' };
+        }
+      }
+    } catch {}
+  }
+  checks.installLock = { ok: !lockActive, active: lockActive, ...(lockHolder ? { holder: lockHolder } : {}) };
+  if (lockActive) remediations.push('Wait for the active installer/uninstaller process holding .dsh-super-plugins.lock to finish.');
+
+  let alreadyInstalled = false;
+  let installedSummary = null;
+  let installedVersions = null;
+  if (profileExists) {
+    try {
+      installedSummary = verifyInstallation({ dshHome, profile });
+      alreadyInstalled = true;
+      const stageRoot = path.join(dshHome, 'local-packages', 'dsh-super-plugins');
+      const saPkg = readJsonSafe(path.join(stageRoot, 'superagent', 'package.json'));
+      const stPkg = readJsonSafe(path.join(stageRoot, 'super-teams', 'package.json'));
+      const verFile = path.join(stageRoot, 'super-teams', 'src', 'engine', 'version.mjs');
+      let installedEngineVersion = null;
+      if (fs.existsSync(verFile)) {
+        const verText = fs.readFileSync(verFile, 'utf8');
+        const m = verText.match(/ENGINE_VERSION\s*=\s*['"]([^'"]+)['"]/);
+        if (m) installedEngineVersion = m[1];
+      }
+      const installedLock = readJsonSafe(path.join(stageRoot, 'super-teams', 'src', 'engine', 'core', 'core-lock.json'));
+      installedVersions = {
+        engine: installedEngineVersion,
+        superagent: saPkg?.version ?? null,
+        superTeams: stPkg?.version ?? null,
+        sharedCore: installedLock?.coreVersion ?? null,
+      };
+    } catch {
+      alreadyInstalled = false;
+    }
+  }
+  checks.existingInstallation = {
+    installed: alreadyInstalled,
+    ...(installedSummary ? { versions: installedVersions, plugins: installedSummary.plugins } : {}),
+  };
+
+  const readyToInstall = Boolean(
+    checks.runtime.ok &&
+    checks.packageSource.ok &&
+    checks.dshCli.ok &&
+    checks.dshHome.ok &&
+    checks.profile.ok &&
+    checks.installLock.ok
+  );
+
+  return {
+    ok: readyToInstall,
+    mode: 'preflight',
+    readyToInstall,
+    readOnly: true,
+    platform: process.platform,
+    dshHome,
+    profile,
+    targetVersions: {
+      engine: ENGINE_VERSION,
+      superagent: SUPERAGENT_VERSION,
+      superTeams: SUPER_TEAMS_VERSION,
+      sharedCore: EXPECTED_CORE_VERSION,
+    },
+    checks,
+    remediations,
+  };
+}
+
+/**
+ * 纯只读综合诊断：结合 preflight、插件与技能 SHA-256 校验及 Shared Core 锁验证。
+ */
+export function runDoctor(opts) {
+  const preflight = runPreflight(opts);
+  const dshHome = path.resolve(opts.dshHome);
+  const profile = opts.profile;
+  let verification = null;
+  let verificationError = null;
+  let coreVerification = null;
+
+  if (preflight.checks.profile.exists) {
+    try {
+      verification = verifyInstallation({ dshHome, profile });
+    } catch (err) {
+      verificationError = err.message;
+    }
+    const installedCoreDir = path.join(dshHome, 'local-packages', 'dsh-super-plugins', 'super-teams', 'src', 'engine', 'core');
+    if (fs.existsSync(installedCoreDir)) {
+      coreVerification = verifyCoreLockInRoot(installedCoreDir);
+    }
+  }
+
+  const profileDataDir = path.join(dshHome, 'profiles', profile, 'plugin-data', 'dsh-super-teams');
+  const legacySharedDataDir = path.join(dshHome, 'plugin-data', 'dsh-super-teams');
+  const engineDbPath = path.join(profileDataDir, 'engine.sqlite');
+  const overallOk = Boolean(preflight.readyToInstall && verification?.ok && coreVerification?.ok !== false);
+
+  return {
+    ok: overallOk,
+    mode: 'doctor',
+    readOnly: true,
+    platform: process.platform,
+    dshHome,
+    profile,
+    preflight,
+    installation: verification ? { ok: true, plugins: verification.plugins, skills: verification.skills } : { ok: false, error: verificationError || 'Not installed yet' },
+    installedCore: coreVerification,
+    dataState: {
+      profileDataDir,
+      profileDataExists: fs.existsSync(profileDataDir),
+      engineSqliteExists: fs.existsSync(engineDbPath),
+      legacySharedDataExists: fs.existsSync(legacySharedDataDir),
+    },
+  };
+}
+
 function verifyInstallation({ dshHome, profile }) {
   const profileManifestPath = path.join(dshHome, 'profiles', profile, 'package.json');
   if (!fs.existsSync(profileManifestPath)) {
@@ -512,9 +808,10 @@ function verifyInstallation({ dshHome, profile }) {
         throw new Error(`SHA-256 mismatch in skill file ${entry.name}/${relFile}`);
       }
     }
+    const stagedPkg = readJsonSafe(path.join(stageRoot, entry.package, 'package.json'));
     verifiedSkills.push({
       name: entry.name,
-      version: entry.version,
+      version: stagedPkg?.version ?? entry.version,
       path: installedDir,
       fileCount: stagedFiles.length,
     });
@@ -878,6 +1175,14 @@ async function performInstallLocked(opts) {
   const profileDir = path.join(dshHome, 'profiles', profile);
   const profileManifestPath = path.join(profileDir, 'package.json');
 
+  for (const [label, checkPath] of [
+    ['dshHome', dshHome],
+    ['profileDir', profileDir],
+  ]) {
+    const linkCheck = inspectPathNoLinks(checkPath, label);
+    if (!linkCheck.safe) throw new Error(linkCheck.error);
+  }
+
   if (!fs.existsSync(profileManifestPath)) {
     throw new Error(
       `DeepSeek Harness profile "${profile}" not found at ${profileManifestPath}. Open DeepSeek Harness once to initialize your profile first.`
@@ -905,7 +1210,12 @@ async function performInstallLocked(opts) {
 
   // 1. Atomically stage self-contained package copies inside <dshHome>/local-packages before swapping
   const localPackagesDir = path.join(dshHome, 'local-packages');
+  if (fs.existsSync(localPackagesDir)) {
+    const lpAudit = inspectPathNoLinks(localPackagesDir, 'local-packages');
+    if (!lpAudit.safe) throw new Error(lpAudit.error);
+  }
   fs.mkdirSync(localPackagesDir, { recursive: true });
+  assertSafeDeletionTarget(dshHome, path.join(localPackagesDir, 'dsh-super-plugins'));
   const stageRoot = path.join(localPackagesDir, 'dsh-super-plugins');
   const tempStageRoot = path.join(localPackagesDir, `.staging-dsh-super-plugins-${process.pid}-${randSuffix}`);
   const prevStageBackup = path.join(localPackagesDir, `.backup-dsh-super-plugins-${process.pid}-${randSuffix}`);
@@ -922,8 +1232,12 @@ async function performInstallLocked(opts) {
   }
 
   // 2. Back up any pre-existing skills before replacing
-  const skillRoot = path.join(dshHome, 'skills');
-  fs.mkdirSync(skillRoot, { recursive: true });
+  const skillRootRaw = path.join(dshHome, 'skills');
+  const skillLinkAudit = inspectPathNoLinks(skillRootRaw, 'skills root');
+  if (!skillLinkAudit.safe) throw new Error(skillLinkAudit.error);
+  fs.mkdirSync(skillRootRaw, { recursive: true });
+  const skillRoot = fs.realpathSync(skillRootRaw);
+  assertSafeDeletionTarget(dshHome, skillRoot);
   const previousSkills = [];
   for (const entry of SKILL_ENTRIES) {
     const dst = path.join(skillRoot, entry.name);
@@ -1222,12 +1536,22 @@ if (isMain) {
   try {
     const result = opts.mode === 'verify'
       ? verifyInstallation(opts)
-      : opts.mode === 'uninstall'
-        ? await performUninstall(opts)
-        : await performInstall(opts);
+      : opts.mode === 'preflight'
+        ? runPreflight(opts)
+        : opts.mode === 'doctor'
+          ? runDoctor(opts)
+          : opts.mode === 'uninstall'
+            ? await performUninstall(opts)
+            : await performInstall(opts);
 
     if (opts.json) {
       console.log(JSON.stringify(result, null, 2));
+    } else if (opts.mode === 'preflight') {
+      console.log(`[${result.readyToInstall ? 'OK' : 'WARN'}] DSH Preflight (${result.platform}) | readyToInstall=${result.readyToInstall} | node=${result.checks.runtime.nodeVersion} | cli=${result.checks.dshCli.ok ? result.checks.dshCli.path : 'missing'} | profile=${result.checks.profile.ok}`);
+      for (const rem of result.remediations) console.log(`  - ${rem}`);
+    } else if (opts.mode === 'doctor') {
+      console.log(`[${result.ok ? 'OK' : 'WARN'}] DSH Doctor (${result.platform}) | installed=${result.installation.ok} | core=${result.installedCore?.coreVersion ?? 'n/a'} | db=${result.dataState.engineSqliteExists}`);
+      for (const rem of result.preflight?.remediations || []) console.log(`  - ${rem}`);
     } else if (opts.mode === 'verify') {
       console.log(`[OK] Verified SuperAgent + Super Teams installation in ${result.dshHome} (profile: ${result.profile}, ${result.skills.length} regular skills verified).`);
     } else if (opts.mode === 'uninstall') {
@@ -1236,6 +1560,9 @@ if (isMain) {
       console.log(`[OK] Installed SuperAgent ${SUPERAGENT_VERSION} + Super Teams ${SUPER_TEAMS_VERSION} (Engine ${ENGINE_VERSION}) into ${result.dshHome} (profile: ${result.profile}).`);
       console.log(`     Backup saved to: ${result.backup}`);
       console.log(`     Please restart DeepSeek Harness once to load the updated plugins and Team Workbench.`);
+    }
+    if ((opts.mode === 'preflight' || opts.mode === 'doctor') && !result.ok) {
+      process.exitCode = 1;
     }
   } catch (err) {
     if (opts.json) {

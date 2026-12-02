@@ -3,6 +3,8 @@ param(
     [string]$DshHome = '',
     [string]$Profile = 'desktop',
     [string]$BackupRoot = '',
+    [switch]$Preflight,
+    [switch]$Doctor,
     [switch]$Verify,
     [switch]$Uninstall,
     [switch]$PurgeData,
@@ -56,6 +58,8 @@ $cliArgs = @($scriptPath, '--profile', $Profile)
 if ($DshInstallPath) { $cliArgs += @('--dsh-install-dir', $DshInstallPath) }
 if ($DshHome) { $cliArgs += @('--dsh-home', $DshHome) }
 if ($BackupRoot) { $cliArgs += @('--backup-root', $BackupRoot) }
+if ($Preflight) { $cliArgs += '--preflight' }
+if ($Doctor) { $cliArgs += '--doctor' }
 if ($Verify) { $cliArgs += '--verify' }
 if ($Uninstall) { $cliArgs += '--uninstall' }
 if ($PurgeData) { $cliArgs += '--purge-data' }

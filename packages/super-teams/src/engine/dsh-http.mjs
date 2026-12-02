@@ -191,7 +191,7 @@ export function createDshEngineRouter({
       const url = new URL(req.url ?? '/', 'http://127.0.0.1');
       const pathname = normalizePathname(url.pathname);
 
-      if (req.method === 'GET' && ['/', '/app.js', '/delivery-download.js', '/style.css', '/template.html'].includes(pathname)) {
+      if (req.method === 'GET' && ['/', '/app.js', '/delivery-download.js', '/delivery-panel-shared.js', '/style.css', '/template.html'].includes(pathname)) {
         const name = pathname === '/' ? 'index.html' : pathname.slice(1);
         let content = readFileSync(join(publicDir, name));
         if (name === 'index.html') {
@@ -314,6 +314,7 @@ export function createDshEngineRouter({
 
       if (req.method === 'GET' && pathname === '/api/refusals') return send(200, { refusals: engine.listRefusals(integer(query.limit, 50, 200)) });
       if (req.method === 'GET' && pathname === '/api/security/posture') return send(200, engine.getIsolationPosture());
+      if (req.method === 'POST' && pathname === '/api/topology/assess') return send(200, engine.assessTopology(input));
       if (req.method === 'POST' && pathname === '/api/repo/probe') return send(200, engine.probeRepoEnvironment(input.repoPath));
       if (req.method === 'GET' && pathname === '/api/overview') {
         if (query.attentionOnly !== undefined && !['true', 'false'].includes(query.attentionOnly)) {
