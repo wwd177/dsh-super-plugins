@@ -665,7 +665,7 @@ export class DshSuperTeamsRuntime {
     if (name === 'engine_submit') {
       const task = engine.submit({
         ...a,
-        ...(caller.rootSessionId ? { sessionId: caller.rootSessionId } : {}),
+        ...(!a.teamId && caller.rootSessionId ? { sessionId: caller.rootSessionId } : {}),
       });
       return {
         taskId: task.id,

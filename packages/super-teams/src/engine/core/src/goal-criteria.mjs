@@ -23,8 +23,8 @@ export function extractRequirementSegments(rawGoal) {
   if (!normalized) return [];
   const rawChunks = normalized
     .split(/\n+/)
-    .flatMap(line => line.split(/(?<=[。！？；;])\s*|\s*(?:^|\s)(?=\d+[.)、]\s)/))
-    .map(chunk => chunk.replace(/^[-*•\d.)、\s]+/, '').trim())
+    .flatMap(line => line.split(/(?<=[。！？；;])\s*|(?<=\S)\s+(?=\d+(?:\.(?!\d)|[)）](?!\d)|、(?!\d))\s*)/))
+    .map(chunk => chunk.trim().replace(/^(?:[-*•]\s+|\d+(?:\.(?!\d)|[)）](?!\d)|、(?!\d))\s*|\(\d+\)\s*|\[\d+\]\s*)/, '').trim())
     .filter(chunk => chunk.length >= 2);
   const seen = new Set();
   const segments = [];
@@ -108,6 +108,7 @@ export function buildCriteriaDraft({ rawGoal, criteria = [], dispositions = [] }
     });
   }
 
+  const segTextById = new Map(segments.map(s => [s.id, s.text]));
   const dispMap = new Map();
   for (const d of dispositions ?? []) {
     if (!d || typeof d.segmentId !== 'string' || !segIds.has(d.segmentId)) continue;
@@ -117,11 +118,27 @@ export function buildCriteriaDraft({ rawGoal, criteria = [], dispositions = [] }
     if (typeof d.reason !== 'string' || !d.reason.trim()) {
       throw new Error(`Disposition for ${d.segmentId} requires a non-empty reason`);
     }
+    let targetCriterionId = null;
+    if (d.action === 'merged_into_criterion') {
+      targetCriterionId = typeof d.criterionId === 'string' ? d.criterionId.trim() : '';
+      if (!targetCriterionId || !seenIds.has(targetCriterionId)) {
+        const segText = segTextById.get(d.segmentId) ?? d.segmentId;
+        throw Object.assign(
+          new Error(`Disposition merged_into_criterion for segment ${d.segmentId} ("${segText}") references unknown criterionId "${targetCriterionId || '(empty)'}"`),
+          {
+            code: 'INVALID_DISPOSITION_CRITERION',
+            segmentId: d.segmentId,
+            segmentText: segText,
+            criterionId: targetCriterionId || null,
+          },
+        );
+      }
+    }
     dispMap.set(d.segmentId, {
       segmentId: d.segmentId,
       action: d.action,
       reason: d.reason.trim(),
-      ...(d.criterionId ? { criterionId: String(d.criterionId).trim() } : {}),
+      ...(targetCriterionId ? { criterionId: targetCriterionId } : (d.criterionId ? { criterionId: String(d.criterionId).trim() } : {})),
     });
   }
 
@@ -311,6 +328,18 @@ export function evaluateGoalCriteria({
         requirementText: crit.requirementText,
         status,
         detail,
+      });
+    }
+  }
+
+  const validCritIds = new Set((frozenCriteria.criteria ?? []).map(c => c.id));
+  for (const disp of frozenCriteria.dispositions ?? []) {
+    if (disp?.action === 'merged_into_criterion' && (!disp.criterionId || !validCritIds.has(disp.criterionId))) {
+      missingMandatory.push({
+        id: `invalid-disposition-${disp.segmentId || 'unknown'}`,
+        requirementText: `Disposition merged_into_criterion for ${disp.segmentId} references unknown criterion "${disp.criterionId ?? ''}"`,
+        status: 'invalid_disposition_criterion',
+        detail: disp,
       });
     }
   }

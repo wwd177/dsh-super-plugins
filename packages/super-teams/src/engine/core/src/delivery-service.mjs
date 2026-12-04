@@ -21,6 +21,7 @@ import {
   ZERO_OID,
   sanitizeSuperagentBranch,
   assembleCandidateCommit,
+  deleteCandidatePinRef,
   publishFrozenCandidateRef,
   inspectLocalRef,
   probeBaseDrift,
@@ -156,6 +157,103 @@ export class DeliveryService {
     return signoff;
   }
 
+  _buildCheckEvidence(integrationCheckResult, frozenCriteria = null, explicitCheckId = null) {
+    const checkEvidence = {};
+    if (!integrationCheckResult) return checkEvidence;
+    checkEvidence.__integration__ = integrationCheckResult;
+    checkEvidence.integration = integrationCheckResult;
+    const rawId = explicitCheckId ?? integrationCheckResult.id ?? null;
+    if (typeof rawId === 'string' && rawId.trim()) {
+      checkEvidence[rawId.trim()] = integrationCheckResult;
+    }
+    for (const crit of frozenCriteria?.criteria ?? []) {
+      if (crit?.verificationMode === 'check' && crit.checkId === 'integration') {
+        checkEvidence[crit.checkId] = integrationCheckResult;
+      }
+    }
+    return checkEvidence;
+  }
+
+  _collectOmittedTeamTasks(candidate, liveTasks) {
+    const included = new Set((candidate?.entries ?? []).map(e => e.taskId));
+    return (liveTasks ?? [])
+      .filter(t => !included.has(t.id))
+      .map(t => ({
+        taskId: t.id,
+        title: t.title,
+        state: t.state,
+        executionUnresolved: Boolean(t.executionUnresolved),
+      }));
+  }
+
+  _assertCandidateTasksCurrent(candidate, liveTasks) {
+    const candId = candidate?.id ?? 'unknown';
+    const teamId = candidate?.teamId ?? null;
+    if (!candidate || typeof candidate !== 'object' || !Array.isArray(candidate.entries) || candidate.entries.length === 0) {
+      throw Object.assign(
+        new Error(`Candidate ${candId} is missing non-empty entries array`),
+        { code: 'CANDIDATE_FENCING_STALE', status: 409, teamId, candidateId: candId },
+      );
+    }
+    const entryIds = candidate.entries.map(e => e?.taskId);
+    if (entryIds.some(id => typeof id !== 'string' || !id.trim())) {
+      throw Object.assign(
+        new Error(`Candidate ${candId} entries contain an invalid taskId`),
+        { code: 'CANDIDATE_FENCING_STALE', status: 409, teamId, candidateId: candId },
+      );
+    }
+    const uniqueEntryIds = new Set(entryIds);
+    if (uniqueEntryIds.size !== entryIds.length) {
+      throw Object.assign(
+        new Error(`Candidate ${candId} entries contain duplicate taskIds`),
+        { code: 'CANDIDATE_FENCING_STALE', status: 409, teamId, candidateId: candId },
+      );
+    }
+    if (!Array.isArray(candidate.fencingLedger)) {
+      throw Object.assign(
+        new Error(`Candidate ${candId} is missing fencingLedger`),
+        { code: 'CANDIDATE_FENCING_STALE', status: 409, teamId, candidateId: candId },
+      );
+    }
+    const ledger = candidate.fencingLedger;
+    const ledgerIds = ledger.map(e => e?.taskId);
+    if (
+      ledgerIds.some(id => typeof id !== 'string' || !id.trim())
+      || new Set(ledgerIds).size !== ledgerIds.length
+      || ledgerIds.length !== uniqueEntryIds.size
+      || ledgerIds.some(id => !uniqueEntryIds.has(id))
+    ) {
+      throw Object.assign(
+        new Error(`Candidate ${candId} fencingLedger does not bijectively cover included candidate entries`),
+        { code: 'CANDIDATE_FENCING_STALE', status: 409, teamId, candidateId: candId },
+      );
+    }
+    const byId = new Map((liveTasks ?? []).filter(t => t && typeof t === 'object' && typeof t.id === 'string').map(t => [t.id, t]));
+    for (const exp of ledger) {
+      const cur = byId.get(exp.taskId);
+      const curSnap = cur?.acceptance?.snapshotId ?? null;
+      const curAttemptId = cur?.acceptance?.attemptId ?? cur?.attemptId ?? null;
+      const curAccGen = cur?.acceptance?.attemptGeneration ?? cur?.attemptGeneration ?? 0;
+      const curRawGen = cur?.attemptGeneration ?? 0;
+      const curDigest = cur?.acceptance?.artifactDigest ?? null;
+      const expGen = exp.attemptGeneration ?? 0;
+      if (
+        !cur
+        || cur.state !== 'accepted'
+        || curSnap !== (exp.snapshotId ?? null)
+        || curAttemptId !== (exp.attemptId ?? null)
+        || curAccGen !== expGen
+        || curRawGen !== expGen
+        || curDigest !== (exp.artifactDigest ?? null)
+      ) {
+        throw Object.assign(
+          new Error(`Candidate ${candId} fencing is stale: accepted task ${exp.taskId} changed or was reworked after candidate assembly`),
+          { code: 'CANDIDATE_FENCING_STALE', status: 409, teamId, candidateId: candId, taskId: exp.taskId },
+        );
+      }
+    }
+  }
+
   // ==================== R3 + R5：不可变交付候选与增量修订 ====================
 
   async createCandidate(teamId, {
@@ -164,7 +262,11 @@ export class DeliveryService {
     targetRef = null,
     integrationCheck = null,
     verifyFullReplayEquivalence = true,
+    allowPartial = false,
   } = {}) {
+    if (typeof allowPartial !== 'boolean') {
+      throw new Error('allowPartial must be a boolean');
+    }
     const team = this._team(teamId);
     if (team.workspaceMode !== 'git-worktree' || !team.repoPath || !team.baseCommit) {
       throw new Error('Delivery candidates require a workspaceMode="git-worktree" team');
@@ -176,6 +278,7 @@ export class DeliveryService {
       }
     }
 
+    const explicitSelection = taskIds !== null && taskIds !== undefined;
     const allTasks = this.store.teamTasks(team.id);
     const acceptedPool = allTasks.filter(t => t.state === 'accepted');
     let selectedTasks;
@@ -285,20 +388,16 @@ export class DeliveryService {
       entries: canonicalEntries,
     });
 
+    const selectedIdSet = new Set(selectedTasks.map(t => t.id));
     const unacceptedTasks = allTasks
-      .filter(t => !selectedTasks.some(s => s.id === t.id))
+      .filter(t => !selectedIdSet.has(t.id))
       .map(t => ({ taskId: t.id, title: t.title, state: t.state, executionUnresolved: Boolean(t.executionUnresolved) }));
 
-    const checkEvidence = {};
-    if (assembled.integrationCheck) {
-      checkEvidence.__integration__ = assembled.integrationCheck;
-      if (integrationCheck?.id) checkEvidence[integrationCheck.id] = assembled.integrationCheck;
-      for (const crit of frozenCriteria?.criteria ?? []) {
-        if (crit.verificationMode === 'check' && crit.checkId === 'integration') {
-          checkEvidence[crit.checkId] = assembled.integrationCheck;
-        }
-      }
-    }
+    const checkEvidence = this._buildCheckEvidence(
+      assembled.integrationCheck,
+      frozenCriteria,
+      integrationCheck?.id ?? null,
+    );
 
     const fencingLedger = selectedExpectations;
     const fencingHash = computeFencingHash(fencingLedger);
@@ -335,53 +434,116 @@ export class DeliveryService {
       createdAt: now(),
     };
 
-    const candidate = this.store.transaction(() => {
-      const liveTasks = this.store.teamTasks(team.id);
-      for (const exp of selectedExpectations) {
-        const cur = liveTasks.find(t => t.id === exp.taskId);
-        const curSnap = cur?.acceptance?.snapshotId ?? null;
-        const curAttemptId = cur?.acceptance?.attemptId ?? cur?.attemptId ?? null;
-        const curGen = cur?.acceptance?.attemptGeneration ?? cur?.attemptGeneration ?? 0;
-        const curDigest = cur?.acceptance?.artifactDigest ?? null;
-        if (
-          !cur
-          || cur.state !== 'accepted'
-          || curSnap !== exp.snapshotId
-          || curAttemptId !== exp.attemptId
-          || curGen !== exp.attemptGeneration
-          || curDigest !== exp.artifactDigest
-        ) {
-          throw Object.assign(
-            new Error(`Task ${exp.taskId} changed or was superseded while assembling candidate ${candidateId}`),
-            { code: 'CANDIDATE_FENCING_STALE', taskId: exp.taskId },
-          );
+    const inFlightStates = new Set(['dispatching', 'running', 'pausing', 'cancelling', 'unknown', 'paused-unconfirmed', 'cancelled-unconfirmed']);
+    let candidate;
+    try {
+      candidate = this.store.transaction(() => {
+        const liveTasks = this.store.teamTasks(team.id);
+        for (const exp of selectedExpectations) {
+          const cur = liveTasks.find(t => t.id === exp.taskId);
+          const curSnap = cur?.acceptance?.snapshotId ?? null;
+          const curAttemptId = cur?.acceptance?.attemptId ?? cur?.attemptId ?? null;
+          const curGen = cur?.acceptance?.attemptGeneration ?? cur?.attemptGeneration ?? 0;
+          const curDigest = cur?.acceptance?.artifactDigest ?? null;
+          if (
+            !cur
+            || cur.state !== 'accepted'
+            || curSnap !== exp.snapshotId
+            || curAttemptId !== exp.attemptId
+            || curGen !== exp.attemptGeneration
+            || curDigest !== exp.artifactDigest
+          ) {
+            throw Object.assign(
+              new Error(`Task ${exp.taskId} changed or was superseded while assembling candidate ${candidateId}`),
+              { code: 'CANDIDATE_FENCING_STALE', taskId: exp.taskId },
+            );
+          }
+        }
+        const liveInFlight = liveTasks
+          .filter(t => inFlightStates.has(t.state) || Boolean(t.executionUnresolved))
+          .map(t => ({ taskId: t.id, title: t.title, state: t.state, executionUnresolved: Boolean(t.executionUnresolved) }));
+        const liveUnaccepted = liveTasks
+          .filter(t => !selectedIdSet.has(t.id))
+          .map(t => ({ taskId: t.id, title: t.title, state: t.state, executionUnresolved: Boolean(t.executionUnresolved) }));
+
+        if (!explicitSelection) {
+          if (liveInFlight.length > 0) {
+            throw Object.assign(
+              new Error(`Refusing candidate creation: ${liveInFlight.length} team task(s) entered execution during assembly (${liveInFlight.slice(0, 4).map(t => `${t.title}[${t.state}]`).join(', ')})`),
+              {
+                code: 'TEAM_EXECUTION_IN_FLIGHT',
+                status: 409,
+                details: {
+                  teamId: team.id,
+                  totalTaskCount: liveTasks.length,
+                  acceptedCount: selectedTasks.length,
+                  inFlightTasks: liveInFlight,
+                  unacceptedTasks: liveUnaccepted,
+                },
+              },
+            );
+          }
+          if (liveUnaccepted.length > 0 && allowPartial !== true) {
+            throw Object.assign(
+              new Error(`Refusing candidate creation: ${liveUnaccepted.length} of ${liveTasks.length} team task(s) are not included (${liveUnaccepted.slice(0, 4).map(t => `${t.title}[${t.state}]`).join(', ')}). Pass explicit taskIds or allowPartial: true to freeze an intentional partial candidate.`),
+              {
+                code: 'INCOMPLETE_TEAM_DELIVERY',
+                status: 409,
+                details: {
+                  teamId: team.id,
+                  totalTaskCount: liveTasks.length,
+                  acceptedCount: selectedTasks.length,
+                  unacceptedTaskCount: liveUnaccepted.length,
+                  unacceptedTasks: liveUnaccepted,
+                },
+              },
+            );
+          }
+        }
+
+        candidateDraft.unacceptedTasks = liveUnaccepted;
+        candidateDraft.unacceptedTaskCount = liveUnaccepted.length;
+        candidateDraft.isPartial = liveUnaccepted.length > 0;
+
+        const signoffs = this.store.criteriaSignoffs(team.id);
+        const goalEvaluation = evaluateGoalCriteria({
+          frozenCriteria,
+          candidate: candidateDraft,
+          tasks: liveTasks,
+          checkEvidence,
+          signoffs,
+        });
+
+        const hasFailedCheck = assembled.integrationCheck?.passed === false
+          || selectedTasks.some(t => t.verification?.passed === false && !t.acceptance?.acknowledgeHostFailure);
+        const finalized = {
+          ...candidateDraft,
+          goalEvaluation,
+          status: hasFailedCheck
+            ? 'verification_failed'
+            : (goalEvaluation.goalPassed ? 'goal_verified' : 'ready_for_review'),
+        };
+
+        this.store.saveCandidate(finalized);
+        const freshTeam = this._team(team.id);
+        freshTeam.latestCandidateId = finalized.id;
+        this._saveTeam(freshTeam, 'candidate-created');
+        return finalized;
+      });
+    } catch (err) {
+      if (assembled.pinRef) {
+        const cleanup = await deleteCandidatePinRef({
+          repoPath: assembled.repoPath,
+          pinRef: assembled.pinRef,
+          expectedCommitOid: assembled.commitOid,
+        });
+        if (!cleanup.ok) {
+          this.engine.emit?.('diagnostic', { type: 'pin-cleanup-failed', teamId: team.id, candidateId, ...cleanup });
+          err.pinCleanupFailed = cleanup;
         }
       }
-      const signoffs = this.store.criteriaSignoffs(team.id);
-      const goalEvaluation = evaluateGoalCriteria({
-        frozenCriteria,
-        candidate: candidateDraft,
-        tasks: liveTasks,
-        checkEvidence,
-        signoffs,
-      });
-
-      const hasFailedCheck = assembled.integrationCheck?.passed === false
-        || selectedTasks.some(t => t.verification?.passed === false && !t.acceptance?.acknowledgeHostFailure);
-      const finalized = {
-        ...candidateDraft,
-        goalEvaluation,
-        status: hasFailedCheck
-          ? 'verification_failed'
-          : (goalEvaluation.goalPassed ? 'goal_verified' : 'ready_for_review'),
-      };
-
-      this.store.saveCandidate(finalized);
-      const freshTeam = this._team(team.id);
-      freshTeam.latestCandidateId = finalized.id;
-      this._saveTeam(freshTeam, 'candidate-created');
-      return finalized;
-    });
+      throw err;
+    }
 
     return { ok: assembled.ok, candidate };
   }
@@ -393,11 +555,7 @@ export class DeliveryService {
     const frozenCriteria = this.store.latestGoalCriteria(team.id);
     const allTasks = this.store.teamTasks(team.id);
     const signoffs = this.store.criteriaSignoffs(team.id);
-    const checkEvidence = {};
-    if (cand.integrationCheck) {
-      checkEvidence.__integration__ = cand.integrationCheck;
-      checkEvidence.integration = cand.integrationCheck;
-    }
+    const checkEvidence = this._buildCheckEvidence(cand.integrationCheck, frozenCriteria);
     const liveEvaluation = evaluateGoalCriteria({
       frozenCriteria,
       candidate: cand,
@@ -455,12 +613,20 @@ export class DeliveryService {
         );
       }
       const allTasks = this.store.teamTasks(team.id);
-      const signoffs = this.store.criteriaSignoffs(team.id);
-      const checkEvidence = {};
-      if (candidate.integrationCheck) {
-        checkEvidence.__integration__ = candidate.integrationCheck;
-        checkEvidence.integration = candidate.integrationCheck;
+      this._assertCandidateTasksCurrent(candidate, allTasks);
+      const omittedTasks = this._collectOmittedTeamTasks(candidate, allTasks);
+      if (candidate.isPartial !== true && omittedTasks.length > 0) {
+        throw Object.assign(
+          new Error(`Candidate ${candidate.id} was created before ${omittedTasks.length} newer team task(s) (${omittedTasks.slice(0, 4).map(t => `${t.title}[${t.state}]`).join(', ')}); create a new candidate or an explicit partial candidate before approving.`),
+          {
+            code: 'INCOMPLETE_TEAM_DELIVERY',
+            status: 409,
+            details: { teamId: team.id, candidateId: candidate.id, omittedTasks },
+          },
+        );
       }
+      const signoffs = this.store.criteriaSignoffs(team.id);
+      const checkEvidence = this._buildCheckEvidence(candidate.integrationCheck, frozenCriteria);
       const liveGoalEvaluation = evaluateGoalCriteria({
         frozenCriteria,
         candidate,
@@ -530,162 +696,183 @@ export class DeliveryService {
     _testCrashAfterGitUpdateRef = false,
   } = {}) {
     const resolvedExpectedOld = expectedOldOid || ZERO_OID;
-    const prepared = this.store.transaction(() => {
-      const team = this._team(teamId);
-      const candidate = this.store.candidate(candidateId);
-      if (!candidate || candidate.teamId !== team.id) {
-        throw new Error(`Candidate not found in team: ${candidateId}`);
-      }
-      if (candidate.status === 'verification_failed' || candidate.integrationCheck?.passed === false) {
-        throw Object.assign(
-          new Error(`Candidate ${candidate.id} failed verification checks and cannot be published`),
-          { code: 'CANDIDATE_VERIFICATION_FAILED' },
-        );
-      }
-      if (expectedFencingHash && candidate.fencingHash !== expectedFencingHash) {
-        throw Object.assign(
-          new Error(`Candidate ${candidate.id} fencingHash mismatch (expected ${expectedFencingHash}, actual ${candidate.fencingHash ?? 'none'})`),
-          { code: 'CANDIDATE_FENCING_STALE' },
-        );
-      }
-      const approval = this.store.candidateApproval(approvalId);
-      const targetRef = branchName
-        ? sanitizeSuperagentBranch(branchName, team.id).ref
-        : approval?.targetRef;
-      if (!targetRef) {
-        throw new Error('targetRef or branchName is required for local publish');
-      }
-
-      const frozenCriteria = this.store.latestGoalCriteria(team.id);
-      assertApprovalValid({
-        approval,
-        candidate,
-        purpose: 'local_publish',
-        targetRef,
-        expectedOldOid: resolvedExpectedOld,
-        currentCriteriaRevision: frozenCriteria?.revision ?? null,
-        currentGateHash: frozenCriteria?.gateHash ?? null,
-      });
-
-      const allIntents = this.store.teamPublishIntents(team.id);
-      const existingPending = allIntents.find(i => i.targetRef === targetRef && i.status === 'pending_git');
-      if (existingPending) {
-        throw Object.assign(
-          new Error(`Target ref ${targetRef} already has an unresolved publish intent (${existingPending.id}); run reconcile first`),
-          { code: 'PUBLISH_INTENT_IN_FLIGHT', intentId: existingPending.id },
-        );
-      }
-
-      const existingPublished = allIntents.find(
-        i => i.status === 'published'
-          && i.candidateId === candidate.id
-          && i.approvalId === approval.id
-          && i.targetRef === targetRef
-          && (i.expectedOldOid || ZERO_OID) === resolvedExpectedOld,
-      );
-      if (existingPublished) {
-        return { team, candidate, targetRef, replayIntent: existingPublished };
-      }
-
-      const intent = {
-        id: `pub-${randomUUID().slice(0, 12)}`,
-        teamId: team.id,
-        candidateId: candidate.id,
-        approvalId: approval.id,
-        candidateFencingHash: candidate.fencingHash ?? null,
-        approvalFencingHash: approval.candidateFencingHash ?? null,
-        repoPath: candidate.repoPath,
-        targetRef,
-        branch: targetRef.slice('refs/heads/'.length),
-        expectedOldOid: resolvedExpectedOld,
-        targetOid: candidate.commitOid,
-        status: 'pending_git',
-        createdAt: now(),
-        updatedAt: now(),
-      };
-      this.store.savePublishIntent(intent);
-      return { team, candidate, targetRef, intent };
-    });
-
-    if (prepared.replayIntent) {
-      const { candidate, targetRef, replayIntent } = prepared;
-      const observedOid = await inspectLocalRef({ repoPath: candidate.repoPath, ref: targetRef });
-      if (observedOid !== candidate.commitOid) {
-        throw Object.assign(
-          new Error(`Cannot replay published intent ${replayIntent.id}: local ref ${targetRef} drifted to ${observedOid ?? 'missing'} instead of ${candidate.commitOid}`),
-          { code: 'EXTERNAL_DRIFT', observedOid, expectedOid: candidate.commitOid },
-        );
-      }
-      return {
-        ok: true,
-        idempotentReplay: true,
-        scope: 'local_branch_only',
-        remoteMerged: false,
-        intentId: replayIntent.id,
-        candidateId: candidate.id,
-        branch: replayIntent.branch,
-        ref: targetRef,
-        commitOid: candidate.commitOid,
-        treeOid: candidate.treeOid,
-        isPartial: candidate.isPartial,
-        goalPassed: Boolean(candidate.goalEvaluation?.goalPassed),
-      };
-    }
-
-    const { team, candidate, targetRef, intent } = prepared;
-    let published;
+    let releasePublishLock = null;
     try {
-      published = await publishFrozenCandidateRef({
-        repoPath: candidate.repoPath,
-        targetRef,
-        commitOid: candidate.commitOid,
-        expectedOldOid: intent.expectedOldOid,
+      const prepared = this.store.transaction(() => {
+        const team = this._team(teamId);
+        const candidate = this.store.candidate(candidateId);
+        if (!candidate || candidate.teamId !== team.id) {
+          throw new Error(`Candidate not found in team: ${candidateId}`);
+        }
+        if (candidate.status === 'verification_failed' || candidate.integrationCheck?.passed === false) {
+          throw Object.assign(
+            new Error(`Candidate ${candidate.id} failed verification checks and cannot be published`),
+            { code: 'CANDIDATE_VERIFICATION_FAILED' },
+          );
+        }
+        if (expectedFencingHash && candidate.fencingHash !== expectedFencingHash) {
+          throw Object.assign(
+            new Error(`Candidate ${candidate.id} fencingHash mismatch (expected ${expectedFencingHash}, actual ${candidate.fencingHash ?? 'none'})`),
+            { code: 'CANDIDATE_FENCING_STALE' },
+          );
+        }
+        const approval = this.store.candidateApproval(approvalId);
+        const targetRef = branchName
+          ? sanitizeSuperagentBranch(branchName, team.id).ref
+          : approval?.targetRef;
+        if (!targetRef) {
+          throw new Error('targetRef or branchName is required for local publish');
+        }
+
+        const frozenCriteria = this.store.latestGoalCriteria(team.id);
+        assertApprovalValid({
+          approval,
+          candidate,
+          purpose: 'local_publish',
+          targetRef,
+          expectedOldOid: resolvedExpectedOld,
+          currentCriteriaRevision: frozenCriteria?.revision ?? null,
+          currentGateHash: frozenCriteria?.gateHash ?? null,
+        });
+
+        const allIntents = this.store.teamPublishIntents(team.id);
+        const existingPending = allIntents.find(i => i.targetRef === targetRef && i.status === 'pending_git');
+        if (existingPending) {
+          throw Object.assign(
+            new Error(`Target ref ${targetRef} already has an unresolved publish intent (${existingPending.id}); run reconcile first`),
+            { code: 'PUBLISH_INTENT_IN_FLIGHT', intentId: existingPending.id },
+          );
+        }
+
+        const existingPublished = allIntents.find(
+          i => i.status === 'published'
+            && i.candidateId === candidate.id
+            && i.approvalId === approval.id
+            && i.targetRef === targetRef
+            && (i.expectedOldOid || ZERO_OID) === resolvedExpectedOld,
+        );
+        if (existingPublished) {
+          return { team, candidate, targetRef, replayIntent: existingPublished };
+        }
+
+        if (typeof this.engine?.acquireDeliveryPublishLock !== 'function') {
+          throw Object.assign(
+            new Error('Engine acquireDeliveryPublishLock is required before publishing candidate'),
+            { code: 'PUBLISH_LOCK_UNAVAILABLE', status: 500, teamId: team.id, candidateId: candidate.id },
+          );
+        }
+        const lockRelease = this.engine.acquireDeliveryPublishLock(team.id, {
+          mode: candidate.isPartial ? 'partial' : 'full',
+          label: 'publishCandidateLocal',
+        });
+
+        try {
+          const liveTasks = this.store.teamTasks(team.id);
+          this._assertCandidateTasksCurrent(candidate, liveTasks);
+          const omittedTasks = this._collectOmittedTeamTasks(candidate, liveTasks);
+          if (candidate.isPartial !== true && omittedTasks.length > 0) {
+            throw Object.assign(
+              new Error(`Refusing publishCandidateLocal: candidate ${candidate.id} omits ${omittedTasks.length} newer team task(s) (${omittedTasks.slice(0, 4).map(t => `${t.title}[${t.state}]`).join(', ')}). Rebuild candidate to include all tasks or publish an intentional partial candidate.`),
+              {
+                code: 'INCOMPLETE_TEAM_DELIVERY',
+                status: 409,
+                details: { teamId: team.id, candidateId: candidate.id, omittedTasks },
+              },
+            );
+          }
+
+          const intent = {
+            id: `pub-${randomUUID().slice(0, 12)}`,
+            teamId: team.id,
+            candidateId: candidate.id,
+            approvalId: approval.id,
+            candidateFencingHash: candidate.fencingHash ?? null,
+            approvalFencingHash: approval.candidateFencingHash ?? null,
+            repoPath: candidate.repoPath,
+            targetRef,
+            branch: targetRef.slice('refs/heads/'.length),
+            expectedOldOid: resolvedExpectedOld,
+            targetOid: candidate.commitOid,
+            status: 'pending_git',
+            createdAt: now(),
+            updatedAt: now(),
+          };
+          this.store.savePublishIntent(intent);
+          releasePublishLock = lockRelease;
+          return { team, candidate, targetRef, intent };
+        } catch (innerErr) {
+          lockRelease?.();
+          throw innerErr;
+        }
       });
-    } catch (err) {
-      intent.status = 'failed';
-      intent.error = err.message;
-      intent.updatedAt = now();
-      this.store.savePublishIntent(intent);
-      throw err;
-    }
 
-    if (_testCrashAfterGitUpdateRef === true) {
-      throw Object.assign(
-        new Error('Simulated crash after git update-ref before database receipt persistence'),
-        { code: 'SIMULATED_CRASH_AFTER_GIT_UPDATE_REF', intentId: intent.id, targetRef, commitOid: candidate.commitOid },
-      );
-    }
+      if (prepared.replayIntent) {
+        const { candidate, targetRef, replayIntent } = prepared;
+        const observedOid = await inspectLocalRef({ repoPath: candidate.repoPath, ref: targetRef });
+        if (observedOid !== candidate.commitOid) {
+          throw Object.assign(
+            new Error(`Cannot replay published intent ${replayIntent.id}: local ref ${targetRef} drifted to ${observedOid ?? 'missing'} instead of ${candidate.commitOid}`),
+            { code: 'EXTERNAL_DRIFT', observedOid, expectedOid: candidate.commitOid },
+          );
+        }
+        const persistedGoalPassed = replayIntent.goalPassed !== undefined && replayIntent.goalPassed !== null
+          ? Boolean(replayIntent.goalPassed)
+          : (candidate.localPublish?.goalPassed !== undefined && candidate.localPublish?.goalPassed !== null
+              ? Boolean(candidate.localPublish.goalPassed)
+              : Boolean(candidate.goalEvaluation?.goalPassed));
+        return {
+          ok: true,
+          idempotentReplay: true,
+          scope: 'local_branch_only',
+          remoteMerged: false,
+          intentId: replayIntent.id,
+          candidateId: candidate.id,
+          branch: replayIntent.branch,
+          ref: targetRef,
+          commitOid: candidate.commitOid,
+          treeOid: candidate.treeOid,
+          isPartial: candidate.isPartial,
+          goalPassed: persistedGoalPassed,
+        };
+      }
 
-    return this._finalizeLocalPublishReceipt({ team, candidate, intent, published });
+      const { team, candidate, targetRef, intent } = prepared;
+      let published;
+      try {
+        published = await publishFrozenCandidateRef({
+          repoPath: candidate.repoPath,
+          targetRef,
+          commitOid: candidate.commitOid,
+          expectedOldOid: intent.expectedOldOid,
+        });
+      } catch (err) {
+        intent.status = 'failed';
+        intent.error = err.message;
+        intent.updatedAt = now();
+        this.store.savePublishIntent(intent);
+        throw err;
+      }
+
+      if (_testCrashAfterGitUpdateRef === true) {
+        throw Object.assign(
+          new Error('Simulated crash after git update-ref before database receipt persistence'),
+          { code: 'SIMULATED_CRASH_AFTER_GIT_UPDATE_REF', intentId: intent.id, targetRef, commitOid: candidate.commitOid },
+        );
+      }
+
+      return this._finalizeLocalPublishReceipt({ team, candidate, intent, published });
+    } finally {
+      releasePublishLock?.();
+    }
   }
 
   _finalizeLocalPublishReceipt({ team, candidate, intent, published }) {
     const ts = now();
-    intent.status = 'published';
-    intent.publishedAt = ts;
-    intent.updatedAt = ts;
-    this.store.savePublishIntent(intent);
-
     const freshCandidate = this.store.candidate(candidate.id) ?? candidate;
-    freshCandidate.localPublish = {
-      intentId: intent.id,
-      approvalId: intent.approvalId,
-      branch: published.branch,
-      ref: published.ref,
-      commitOid: published.commitOid,
-      at: ts,
-      scope: 'local_branch_only',
-    };
-    this.store.saveCandidate(freshCandidate);
-
     const frozenCriteria = this.store.latestGoalCriteria(team.id);
     const allTasks = this.store.teamTasks(team.id);
     const signoffs = this.store.criteriaSignoffs(team.id);
-    const checkEvidence = {};
-    if (freshCandidate.integrationCheck) {
-      checkEvidence.__integration__ = freshCandidate.integrationCheck;
-      checkEvidence.integration = freshCandidate.integrationCheck;
-    }
+    const checkEvidence = this._buildCheckEvidence(freshCandidate.integrationCheck, frozenCriteria);
     const liveEval = evaluateGoalCriteria({
       frozenCriteria,
       candidate: freshCandidate,
@@ -694,6 +881,24 @@ export class DeliveryService {
       signoffs,
     });
     const effectiveGoalPassed = Boolean(liveEval.goalPassed);
+
+    intent.status = 'published';
+    intent.publishedAt = ts;
+    intent.updatedAt = ts;
+    intent.goalPassed = effectiveGoalPassed;
+    this.store.savePublishIntent(intent);
+
+    freshCandidate.localPublish = {
+      intentId: intent.id,
+      approvalId: intent.approvalId,
+      branch: published.branch,
+      ref: published.ref,
+      commitOid: published.commitOid,
+      at: ts,
+      scope: 'local_branch_only',
+      goalPassed: effectiveGoalPassed,
+    };
+    this.store.saveCandidate(freshCandidate);
 
     const freshTeam = this._team(team.id);
     freshTeam.lastLocalPublish = {

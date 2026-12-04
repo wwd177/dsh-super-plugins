@@ -23,6 +23,7 @@ const common = {
 };
 
 const checkSchema = z.object({
+  id: z.string().trim().min(1).max(120).optional(),
   type: z.enum(['file_exists', 'file_contains', 'json_equals', 'node_test', 'command_test']),
   path: z.string().min(1).optional(),
   value: z.string().optional(),

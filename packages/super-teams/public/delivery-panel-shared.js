@@ -38,14 +38,15 @@ export function parseCriteriaLines(text, tasks = []) {
       }
       if (pool.length) {
         const byText = pool.find(t => (t.title && line.includes(t.title)) || (t.goal && t.goal.includes(line)));
-        const bound = byText || pool[idx % pool.length];
-        return {
-          id: `c-${idx + 1}`,
-          requirementText: line,
-          mandatory: true,
-          verificationMode: 'check',
-          taskId: bound.id,
-        };
+        if (byText) {
+          return {
+            id: `c-${idx + 1}`,
+            requirementText: line,
+            mandatory: true,
+            verificationMode: 'check',
+            taskId: byText.id,
+          };
+        }
       }
       return {
         id: `c-${idx + 1}`,

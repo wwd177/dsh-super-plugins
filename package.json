@@ -1,6 +1,6 @@
 {
   "name": "dsh-super-plugins",
-  "version": "0.23.0-dsh.1",
+  "version": "0.23.1-dsh.1",
   "private": true,
   "type": "module",
   "license": "MIT",
@@ -15,7 +15,7 @@
     "verify:clean-package": "node ./scripts/verify-clean-package.mjs",
     "ci:local": "node ./scripts/ci-local-gate.mjs",
     "ci:local:dev": "node ./scripts/ci-local-gate.mjs --allow-dev-root",
-    "test": "node --no-warnings --test --test-concurrency=4 ./tests/dsh-runtime.test.mjs ./tests/board.test.mjs ./tests/v0170-worktree-polyglot.test.mjs ./tests/v0180-delivery-rulings.test.mjs ./tests/v0190-security-budget-remote.test.mjs ./tests/v0200-env-bench-parity.test.mjs ./tests/v0191-reliability.test.mjs ./tests/v0200-hardening.test.mjs ./tests/v0201-delivery-completeness.test.mjs ./tests/v0202-dsh-desktop-workbench.test.mjs ./tests/v0203-bug-hunt.test.mjs ./tests/v0204-phase0-security-baseline.test.mjs ./tests/v0210-phase1-contracts-registry-ux.test.mjs ./tests/v0220-phase2-fencing-routing-accel.test.mjs ./tests/v0230-phase3a-telemetry-planner-cache.test.mjs",
+    "test": "node --no-warnings --test --test-concurrency=4 ./tests/dsh-runtime.test.mjs ./tests/board.test.mjs ./tests/v0170-worktree-polyglot.test.mjs ./tests/v0180-delivery-rulings.test.mjs ./tests/v0190-security-budget-remote.test.mjs ./tests/v0200-env-bench-parity.test.mjs ./tests/v0191-reliability.test.mjs ./tests/v0200-hardening.test.mjs ./tests/v0201-delivery-completeness.test.mjs ./tests/v0202-dsh-desktop-workbench.test.mjs ./tests/v0203-bug-hunt.test.mjs ./tests/v0204-phase0-security-baseline.test.mjs ./tests/v0210-phase1-contracts-registry-ux.test.mjs ./tests/v0220-phase2-fencing-routing-accel.test.mjs ./tests/v0230-phase3a-telemetry-planner-cache.test.mjs ./tests/v0231-audit-remediation.test.mjs",
     "test:ui": "node --no-warnings ./tests/dsh-ui-smoke.mjs"
   }
 }

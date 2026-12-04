@@ -145,7 +145,14 @@ export function buildRepoMap({
   let budgetTruncated = false;
   const MAX_FILES = 4000;
   const MAX_DIR_ENTRIES = 6000;
-  const isCommittedOid = typeof baseCommit === 'string' && /^[0-9a-f]{7,64}$/i.test(baseCommit);
+  const hasBaseCommit = baseCommit !== null && baseCommit !== undefined && String(baseCommit).trim() !== '';
+  const cleanBaseCommit = hasBaseCommit ? String(baseCommit).trim() : null;
+  if (hasBaseCommit && !/^[0-9a-f]{7,64}$/i.test(cleanBaseCommit)) {
+    throw Object.assign(
+      new Error(`Invalid baseCommit OID for repo-map: "${cleanBaseCommit}"`),
+      { code: 'REPO_MAP_INVALID_BASE_COMMIT' },
+    );
+  }
 
   const readCommittedBlob = oid => {
     try {
@@ -161,15 +168,49 @@ export function buildRepoMap({
   };
 
   let usedGitTree = false;
-  if (isCommittedOid) {
+  let resolvedBaseCommit = null;
+  if (cleanBaseCommit) {
     try {
-      const lsRaw = execFileSync('git', ['ls-tree', '-r', '-l', '-z', baseCommit], {
+      resolvedBaseCommit = execFileSync('git', ['rev-parse', '--verify', `${cleanBaseCommit}^{commit}`], {
         cwd: realRepo,
         encoding: 'utf8',
         windowsHide: true,
-        maxBuffer: 8 * 1024 * 1024,
-      });
-      usedGitTree = true;
+        maxBuffer: 64 * 1024,
+      }).trim();
+    } catch (err) {
+      throw Object.assign(
+        new Error(`Failed to resolve committed git tree ${cleanBaseCommit} for repo-map: ${err.message}`),
+        { code: 'REPO_MAP_GIT_TREE_FAILED', baseCommit: cleanBaseCommit },
+      );
+    }
+
+    usedGitTree = true;
+    const MAX_GIT_LS_TREE_CALLS = 250;
+    const queue = [{ oid: resolvedBaseCommit, prefix: '', depth: 0 }];
+    let queueIdx = 0;
+    let lsCalls = 0;
+
+    while (queueIdx < queue.length) {
+      if (walkedFiles >= MAX_FILES || checkedDirEntries >= MAX_DIR_ENTRIES || lsCalls >= MAX_GIT_LS_TREE_CALLS) {
+        budgetTruncated = true;
+        break;
+      }
+      const node = queue[queueIdx++];
+      lsCalls++;
+      let lsRaw;
+      try {
+        lsRaw = execFileSync('git', ['ls-tree', '-l', '-z', node.oid], {
+          cwd: realRepo,
+          encoding: 'utf8',
+          windowsHide: true,
+          maxBuffer: 64 * 1024 * 1024,
+        });
+      } catch (err) {
+        throw Object.assign(
+          new Error(`Failed to read git tree ${node.oid} (baseCommit ${resolvedBaseCommit}): ${err.message}`),
+          { code: 'REPO_MAP_GIT_TREE_FAILED', baseCommit: resolvedBaseCommit },
+        );
+      }
       const records = lsRaw.split('\0').filter(Boolean);
       for (const rec of records) {
         if (walkedFiles >= MAX_FILES || checkedDirEntries >= MAX_DIR_ENTRIES) {
@@ -180,16 +221,25 @@ export function buildRepoMap({
         const tabIdx = rec.indexOf('\t');
         if (tabIdx < 0) continue;
         const meta = rec.slice(0, tabIdx).trim().split(/\s+/);
-        const childRel = rec.slice(tabIdx + 1).replace(/\\/g, '/');
+        const entryName = rec.slice(tabIdx + 1).replace(/\\/g, '/');
         const mode = meta[0];
         const type = meta[1];
         const oid = meta[2];
         const sizeBytes = Number(meta[3]);
         // Skip symlinks (120000) and submodules/gitlinks (160000)
-        if (type !== 'blob' || mode === '120000' || mode === '160000') continue;
-        const segments = childRel.split('/');
-        if (segments.some(seg => SKIP_DIRS.has(seg))) continue;
-        const baseName = segments.at(-1) || childRel;
+        if (mode === '120000' || mode === '160000') continue;
+        const childRel = node.prefix ? `${node.prefix}/${entryName}` : entryName;
+        if (type === 'tree') {
+          if (SKIP_DIRS.has(entryName)) continue;
+          if (node.depth >= 10) {
+            budgetTruncated = true;
+            continue;
+          }
+          queue.push({ oid, prefix: childRel, depth: node.depth + 1 });
+          continue;
+        }
+        if (type !== 'blob') continue;
+        const baseName = entryName.split('/').at(-1) || entryName;
         walkedFiles++;
         if (MANIFEST_NAMES.has(baseName)) {
           if (baseName === 'package.json' && Number.isFinite(sizeBytes) && sizeBytes <= 256 * 1024) {
@@ -205,12 +255,11 @@ export function buildRepoMap({
           codeFiles.push({ rel: childRel, oid });
         }
       }
-    } catch {
-      usedGitTree = false;
     }
-  }
-
-  if (!usedGitTree) {
+    if (queueIdx < queue.length) {
+      budgetTruncated = true;
+    }
+  } else {
     const walk = (dir, rel, depth) => {
       if (depth > 10 || walkedFiles >= MAX_FILES || checkedDirEntries >= MAX_DIR_ENTRIES) {
         budgetTruncated = true;
@@ -273,8 +322,11 @@ export function buildRepoMap({
     exportLines.push(syms.length ? `${cf.rel}: ${syms.join(', ')}` : cf.rel);
   }
 
+  const effectiveBaseCommit = usedGitTree ? resolvedBaseCommit : null;
   const headerLines = [
-    `REPO_MAP baseCommit=${baseCommit ?? 'HEAD'} files=${walkedFiles} packages=${packageLines.length} tests=${testEntries.length}`,
+    effectiveBaseCommit
+      ? `REPO_MAP baseCommit=${effectiveBaseCommit} source=git-tree files=${walkedFiles} packages=${packageLines.length} tests=${testEntries.length}`
+      : `REPO_MAP source=working-tree files=${walkedFiles} packages=${packageLines.length} tests=${testEntries.length}`,
   ];
   let out = headerLines.join('\n');
   let truncated = budgetTruncated;
@@ -312,7 +364,7 @@ export function buildRepoMap({
   out = truncateUtf8Bytes(out, cap);
 
   const bytes = Buffer.byteLength(out, 'utf8');
-  const sha256 = createHash('sha256').update(`${baseCommit ?? ''}\n${out}`, 'utf8').digest('hex');
+  const sha256 = createHash('sha256').update(`${effectiveBaseCommit ?? ''}\n${usedGitTree ? 'git-tree' : 'working-tree'}\n${out}`, 'utf8').digest('hex');
 
   return {
     text: out,
@@ -320,7 +372,7 @@ export function buildRepoMap({
     bytes,
     maxBytes: cap,
     truncated,
-    baseCommit: baseCommit ?? null,
+    baseCommit: effectiveBaseCommit,
     fileCount: walkedFiles,
     entrypointCount: packageLines.length + testEntries.length,
     coverage: {

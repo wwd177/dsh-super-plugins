@@ -1,11 +1,11 @@
 {
   "name": "@local/dsh-super-teams",
-  "version": "0.20.0-dsh.1",
+  "version": "0.20.1-dsh.1",
   "private": true,
   "type": "module",
   "license": "MIT",
   "icon": "./assets/icon.svg",
-  "description": "SuperAgent 内置审阅工作台与共享持久引擎 · DeepSeek Harness 跨平台通用版（Engine 0.23.0-dsh.1 / Shared Core 0.22.0，四段遥测与 <=4KB Repo Map、Prefix Cache 分区与看门狗观测、单事务 Fencing 与预算闭环、检查点安全续跑、ContractSpec V1 与凭据零继承隔离）",
+  "description": "SuperAgent 内置审阅工作台与共享持久引擎 · DeepSeek Harness 跨平台通用版（Engine 0.23.1-dsh.1 / Shared Core 0.22.1，交付完整性与目标验收门禁、跨会话绑定与重启游标重置、暂停恢复保留重试、有界 BFS Repo Map、四段精确遥测与凭据零继承隔离）",
   "engines": {
     "node": ">=22.13.0",
     "dsh": ">=0.2.0-rc.1 <0.3.0-0"

@@ -352,10 +352,24 @@ window.__ModuleLoader__.load({
             window.addEventListener(OPEN_EVENT, onCustomOpen);
 
             let lastSeq = null;
+            let lastInstanceId = null;
             let inFlight = false;
             let currentAbort = null;
             let disposed = false;
             const apiBase = resolveEngineBase();
+            const handleItems = items => {
+              if (!Array.isArray(items)) return;
+              for (const item of items) {
+                if (disposed) break;
+                if (item?.event === 'open-workbench') {
+                  const targetSid = item.payload?.sessionId ?? null;
+                  if (targetSid && typeof ctx.sessions?.scope === 'function' && ctx.sessions.scope(targetSid) === undefined) {
+                    continue;
+                  }
+                  triggerOpenWorkbench(targetSid, item.payload?.teamId ?? null);
+                }
+              }
+            };
             const poll = async () => {
               if (disposed || inFlight || document.hidden) return;
               inFlight = true;
@@ -363,7 +377,8 @@ window.__ModuleLoader__.load({
               currentAbort = ac;
               try {
                 const cursor = lastSeq === null ? -1 : lastSeq;
-                const res = await fetch(`${apiBase}/api/changes?since=${cursor}`, {
+                const instParam = lastInstanceId ? `&instanceId=${encodeURIComponent(lastInstanceId)}` : '';
+                const res = await fetch(`${apiBase}/api/changes?since=${cursor}${instParam}`, {
                   cache: 'no-store',
                   credentials: 'same-origin',
                   ...(ac ? { signal: ac.signal } : {}),
@@ -373,20 +388,33 @@ window.__ModuleLoader__.load({
                 if (disposed) return;
                 if (typeof data?.seq === 'number') {
                   const wasSubscribed = lastSeq !== null;
-                  if (lastSeq === null || data.seq > lastSeq) {
+                  const nextInstanceId = typeof data?.instanceId === 'string' && data.instanceId ? data.instanceId : null;
+                  const instanceChanged = Boolean(lastInstanceId && nextInstanceId && nextInstanceId !== lastInstanceId);
+                  const seqWrapped = wasSubscribed && data.seq < lastSeq;
+                  if (nextInstanceId) lastInstanceId = nextInstanceId;
+
+                  if (wasSubscribed && (seqWrapped || instanceChanged) && data.reset !== true && data.seq > 0 && (!Array.isArray(data.items) || data.items.length === 0)) {
+                    lastSeq = 0;
+                    const catchUpRes = await fetch(`${apiBase}/api/changes?since=0${nextInstanceId ? `&instanceId=${encodeURIComponent(nextInstanceId)}` : ''}`, {
+                      cache: 'no-store',
+                      credentials: 'same-origin',
+                      ...(ac ? { signal: ac.signal } : {}),
+                    });
+                    if (!catchUpRes.ok || disposed) return;
+                    const catchUpData = await catchUpRes.json();
+                    if (disposed) return;
+                    if (typeof catchUpData?.seq === 'number') {
+                      lastSeq = catchUpData.seq;
+                      handleItems(catchUpData.items);
+                    }
+                    return;
+                  }
+
+                  if (lastSeq === null || data.reset === true || seqWrapped || instanceChanged || data.seq > lastSeq) {
                     lastSeq = data.seq;
                   }
-                  if (wasSubscribed && Array.isArray(data.items)) {
-                    for (const item of data.items) {
-                      if (disposed) break;
-                      if (item?.event === 'open-workbench') {
-                        const targetSid = item.payload?.sessionId ?? null;
-                        if (targetSid && typeof ctx.sessions?.scope === 'function' && ctx.sessions.scope(targetSid) === undefined) {
-                          continue;
-                        }
-                        triggerOpenWorkbench(targetSid, item.payload?.teamId ?? null);
-                      }
-                    }
+                  if (wasSubscribed) {
+                    handleItems(data.items);
                   }
                 }
               } catch {}

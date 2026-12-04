@@ -883,9 +883,17 @@ export async function assembleCandidateCommit({
       await exportCandidateForTesting({ cwd: repoInfo.repoPath, candidateCommit: primaryResult.commitOid, destDir: testExportDir });
       try {
         const evidence = await runIntegrationCheck({ cwd: testExportDir, check: integrationCheck, sourceStore, evidenceDir });
-        integrationResult = { passed: true, status: 'passed', type: integrationCheck.type, commitOid: primaryResult.commitOid, evidence };
+        integrationResult = {
+          ...(integrationCheck.id ? { id: String(integrationCheck.id).trim() } : {}),
+          passed: true,
+          status: 'passed',
+          type: integrationCheck.type,
+          commitOid: primaryResult.commitOid,
+          evidence,
+        };
       } catch (err) {
         integrationResult = {
+          ...(integrationCheck.id ? { id: String(integrationCheck.id).trim() } : {}),
           passed: false,
           status: 'failed',
           type: integrationCheck.type,
@@ -990,6 +998,85 @@ export async function probeBaseDrift({ repoPath, baseCommit, targetRef = 'HEAD',
 }
 
 /**
+ * 清理尚未写入业务记录或临时合并失败的候选 pin ref，防止拒绝提交后留下孤立引用。
+ * 返回结构化结果而非静默吞错：若 pin 已不存在视为清理通过（deleted: false）；若 Git 删除失败则返回 ok: false 以便保留告警证据。
+ */
+export async function deleteCandidatePinRef({ repoPath, pinRef, expectedCommitOid = null }) {
+  const leaf = typeof pinRef === 'string' && pinRef.startsWith('refs/superagent/candidates/')
+    ? pinRef.slice('refs/superagent/candidates/'.length)
+    : '';
+  if (
+    !leaf
+    || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(leaf)
+    || leaf.includes('..')
+    || leaf.endsWith('.')
+    || leaf.endsWith('.lock')
+  ) {
+    return { ok: false, deleted: false, pinRef: pinRef ?? null, error: 'Invalid candidate pinRef format' };
+  }
+  const rawExpected = typeof expectedCommitOid === 'string' ? expectedCommitOid.trim() : null;
+  if (expectedCommitOid !== null && expectedCommitOid !== undefined) {
+    // Git CLI treats ZERO_OID in `update-ref -d <ref> 0000...` as unconditional delete rather than CAS check.
+    if (!rawExpected || !OID_RE.test(rawExpected) || rawExpected === ZERO_OID) {
+      return { ok: false, deleted: false, pinRef, error: 'Invalid non-zero expectedCommitOid for pin cleanup' };
+    }
+  }
+  const hasExpectedOid = Boolean(rawExpected);
+  const args = hasExpectedOid
+    ? ['update-ref', '--no-deref', '-d', pinRef, rawExpected]
+    : ['update-ref', '--no-deref', '-d', pinRef];
+  try {
+    const res = await runGit(args, { cwd: repoPath });
+    if (res.code === 0) {
+      return { ok: true, deleted: true, pinRef, error: null };
+    }
+    const detail = (res.stderr || res.stdout?.toString?.('utf8') || `git update-ref -d exited with code ${res.code}`).trim().slice(0, 400);
+    let probe;
+    try {
+      probe = await runGit(['show-ref', '--exists', pinRef], { cwd: repoPath });
+    } catch (probeErr) {
+      return {
+        ok: false,
+        deleted: false,
+        pinRef,
+        expectedCommitOid: hasExpectedOid ? rawExpected : null,
+        error: detail,
+        probeError: probeErr?.message ?? String(probeErr),
+      };
+    }
+    const probeErrText = (probe.stderr || '').trim().slice(0, 400);
+    if (probe.code === 2) {
+      return { ok: true, deleted: false, pinRef, error: null };
+    }
+    if (probe.code === 129 || /unknown option.*exists/i.test(probeErrText)) {
+      const legacyProbe = await runGit(['show-ref', '--verify', '--quiet', pinRef], { cwd: repoPath }).catch(e => ({ code: -1, stderr: e?.message ?? String(e) }));
+      const looseRes = await runGit(['rev-parse', '--git-path', pinRef], { cwd: repoPath }).catch(() => null);
+      const loosePath = looseRes?.code === 0 ? path.resolve(repoPath, looseRes.stdout.toString('utf8').trim()) : null;
+      let looseAbsent = false;
+      if (loosePath) {
+        try { fs.lstatSync(loosePath); looseAbsent = false; }
+        catch (stErr) { looseAbsent = stErr?.code === 'ENOENT'; }
+      }
+      if (legacyProbe.code === 1 && !(legacyProbe.stderr && String(legacyProbe.stderr).trim()) && looseAbsent) {
+        return { ok: true, deleted: false, pinRef, error: null };
+      }
+    }
+    const observedOid = probe.code === 0 ? await inspectLocalRef({ repoPath, ref: pinRef }).catch(() => null) : null;
+    return {
+      ok: false,
+      deleted: false,
+      pinRef,
+      expectedCommitOid: hasExpectedOid ? rawExpected : null,
+      ...(observedOid ? { observedOid } : {}),
+      error: detail,
+      ...(probe.code !== 0 ? { probeError: probeErrText || `git show-ref --exists exited with code ${probe.code}` } : {}),
+    };
+  } catch (err) {
+    return { ok: false, deleted: false, pinRef, error: err?.message ?? String(err) };
+  }
+}
+
+/**
  * 向后兼容的合并入口：底层复用冻结候选组装与原子 CAS 发布，保证旧测试与工具零回归。
  */
 export async function runTeamMerge({
@@ -1004,6 +1091,7 @@ export async function runTeamMerge({
   apply = false,
   branchName = null,
   runIntegrationCheck = null,
+  beforePublish = null,
 }) {
   const candidateId = `legacy-${randomUUID().slice(0, 12)}`;
   const assembled = await assembleCandidateCommit({
@@ -1041,9 +1129,18 @@ export async function runTeamMerge({
     }
     if (assembled.integrationCheck && !assembled.integrationCheck.passed) {
       if (apply) {
+        let pinCleanup = null;
+        if (assembled.pinRef) {
+          pinCleanup = await deleteCandidatePinRef({
+            repoPath: assembled.repoPath,
+            pinRef: assembled.pinRef,
+            expectedCommitOid: assembled.commitOid,
+          });
+        }
         throw Object.assign(new Error(`Integration check failed on merged commit ${assembled.commitOid}: ${assembled.integrationCheck.error}`), {
           code: 'INTEGRATION_CHECK_FAILED',
           integrationCheck: assembled.integrationCheck,
+          ...(pinCleanup && !pinCleanup.ok ? { pinCleanupFailed: pinCleanup } : {}),
         });
       }
       return {
@@ -1064,13 +1161,30 @@ export async function runTeamMerge({
 
   let branchTarget = null;
   if (apply) {
-    branchTarget = sanitizeSuperagentBranch(branchName, teamId);
-    await publishFrozenCandidateRef({
-      repoPath: assembled.repoPath,
-      targetRef: branchTarget.ref,
-      commitOid: assembled.commitOid,
-      expectedOldOid: ZERO_OID,
-    });
+    try {
+      if (typeof beforePublish === 'function') {
+        await beforePublish({ assembled });
+      }
+      branchTarget = sanitizeSuperagentBranch(branchName, teamId);
+      await publishFrozenCandidateRef({
+        repoPath: assembled.repoPath,
+        targetRef: branchTarget.ref,
+        commitOid: assembled.commitOid,
+        expectedOldOid: ZERO_OID,
+      });
+    } catch (err) {
+      if (assembled.pinRef) {
+        const cleanup = await deleteCandidatePinRef({
+          repoPath: assembled.repoPath,
+          pinRef: assembled.pinRef,
+          expectedCommitOid: assembled.commitOid,
+        });
+        if (!cleanup.ok) {
+          err.pinCleanupFailed = cleanup;
+        }
+      }
+      throw err;
+    }
   }
 
   return {

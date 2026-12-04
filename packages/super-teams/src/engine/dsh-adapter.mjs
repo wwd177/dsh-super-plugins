@@ -21,6 +21,7 @@ function extractSessionUsageAndText(events = []) {
   let outputTokens = 0;
   let cachedInputTokens = 0;
   let hasUsage = false;
+  let hasCachedUsage = false;
   let lastAssistantText = '';
   for (const ev of events) {
     const data = ev?.data ?? ev;
@@ -33,11 +34,16 @@ function extractSessionUsageAndText(events = []) {
     if (u && typeof u === 'object') {
       const inp = Number(u.inputTokens ?? u.input_tokens ?? u.prompt_tokens);
       const out = Number(u.outputTokens ?? u.output_tokens ?? u.completion_tokens);
-      const cached = Number(u.cachedInputTokens ?? u.cached_input_tokens ?? u.cacheReadInputTokens ?? 0);
+      const rawCached = u.cachedInputTokens ?? u.cached_input_tokens ?? u.cacheReadInputTokens ?? u.cache_read_input_tokens;
+      const hasRawCached = rawCached !== undefined && rawCached !== null && rawCached !== '';
+      const cached = hasRawCached ? Number(rawCached) : NaN;
       if (Number.isFinite(inp) && inp >= 0 && Number.isFinite(out) && out >= 0) {
         inputTokens += inp;
         outputTokens += out;
-        if (Number.isFinite(cached) && cached >= 0) cachedInputTokens += cached;
+        if (hasRawCached && Number.isFinite(cached) && cached >= 0) {
+          cachedInputTokens += cached;
+          hasCachedUsage = true;
+        }
         hasUsage = true;
       }
     }
@@ -47,7 +53,7 @@ function extractSessionUsageAndText(events = []) {
         source: 'deepseek-harness-session',
         inputTokens,
         outputTokens,
-        cachedInputTokens,
+        cachedInputTokens: hasCachedUsage ? cachedInputTokens : null,
         totalTokens: inputTokens + outputTokens,
       }
     : null;
@@ -131,6 +137,7 @@ function extractEventTurnId(ev) {
 function mapStopReasonToTerminalStatus(kind) {
   if (kind === 'completed') return 'completed';
   if (kind === 'error' || kind === 'blocked' || kind === 'max-tokens') return 'failed';
+  if (kind === 'aborted' || kind === 'interrupted') return 'interrupted';
   return null;
 }
 
@@ -786,6 +793,17 @@ export class DshAdapter {
     }
 
     let seenEventCount = 0;
+    let lastReportedTotalTokens = -1;
+    const emitUsageIfAdvanced = events => {
+      const { usage: liveUsage } = extractSessionUsageAndText(events);
+      if (liveUsage && Number.isFinite(liveUsage.totalTokens) && liveUsage.totalTokens > lastReportedTotalTokens) {
+        lastReportedTotalTokens = liveUsage.totalTokens;
+        onEvent({
+          method: 'thread/tokenUsage/updated',
+          params: { threadId, turnId, tokenUsage: { total: liveUsage } },
+        });
+      }
+    };
     const pollEvents = () => {
       try {
         const child = agents.get(receipt.childId);
@@ -798,6 +816,7 @@ export class DshAdapter {
           const mapped = summarizeDshSessionEvent(ev);
           if (mapped) onEvent(mapped);
         }
+        emitUsageIfAdvanced(events);
       } catch { /* ignore observer errors */ }
     };
     const observerTimer = setInterval(pollEvents, 400);
@@ -834,7 +853,16 @@ export class DshAdapter {
         const directText = extractTextBlocks(settled?.output);
         const text = directText || lastAssistantText || '';
         const stopReason = settled?.stopReason ?? 'error';
-        try { onEvent({ method: 'turn/completed', params: { turn: { id: turnId, status: stopReason } } }); } catch {}
+        try {
+          if (usage && Number.isFinite(usage.totalTokens) && usage.totalTokens > lastReportedTotalTokens) {
+            lastReportedTotalTokens = usage.totalTokens;
+            onEvent({
+              method: 'thread/tokenUsage/updated',
+              params: { threadId, turnId, tokenUsage: { total: usage } },
+            });
+          }
+          onEvent({ method: 'turn/completed', params: { turn: { id: turnId, status: stopReason } } });
+        } catch {}
 
         if (stopReason === 'completed' && !interruptedByCaller) {
           return { status: 'completed', text, usage, error: null };

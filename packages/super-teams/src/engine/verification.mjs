@@ -163,6 +163,9 @@ export function validateCommandTest(check) {
 
 export function validateCheck(check) {
   if (!check || !['file_exists', 'file_contains', 'json_equals', 'node_test', 'command_test'].includes(check.type)) throw new Error('Unsupported artifact check');
+  if (check.id !== undefined && (typeof check.id !== 'string' || !check.id.trim() || check.id.length > 120)) {
+    throw new Error('Check id must be a non-empty string up to 120 characters');
+  }
   if (check.type === 'command_test') {
     validateCommandTest(check);
     return;

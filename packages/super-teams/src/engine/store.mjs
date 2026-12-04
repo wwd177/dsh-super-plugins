@@ -64,13 +64,28 @@ export class Store {
     this.lockPath = path.join(dataDir, 'writer.lock');
     this.guardPath = path.join(dataDir, '.writer-recovery.sqlite');
     this.owner = { version: 2, pid: process.pid, birth: processBirth(process.pid), token: randomUUID() };
+    this._pendingLockCleanup = false;
     this._guard(() => {
       const previous = readOwner(this.lockPath);
       if (previous && !isStale(previous)) throw new Error('Engine data directory already has a writer');
       if (previous) fs.unlinkSync(this.lockPath);
-      this.lock = fs.openSync(this.lockPath, 'wx');
-      fs.writeFileSync(this.lock, JSON.stringify(this.owner));
-      fs.fsyncSync(this.lock);
+      const fd = fs.openSync(this.lockPath, 'wx');
+      this.lock = fd;
+      this._pendingLockCleanup = true;
+      try {
+        fs.writeFileSync(fd, JSON.stringify(this.owner));
+        fs.fsyncSync(fd);
+      } catch (initErr) {
+        try { fs.closeSync(fd); } catch {}
+        this.lock = undefined;
+        try {
+          if (readOwner(this.lockPath)?.token === this.owner.token) {
+            fs.unlinkSync(this.lockPath);
+            this._pendingLockCleanup = false;
+          }
+        } catch {}
+        throw initErr;
+      }
     });
     try {
       this.db = new DatabaseSync(path.join(dataDir, 'engine.sqlite'));
@@ -209,9 +224,12 @@ export class Store {
     this.db?.close(); this.db = null;
     if (this.lock !== undefined) {
       fs.closeSync(this.lock); this.lock = undefined;
+    }
+    if (this._pendingLockCleanup) {
       this._guard(() => {
         if (readOwner(this.lockPath)?.token === this.owner.token) fs.unlinkSync(this.lockPath);
       });
+      this._pendingLockCleanup = false;
     }
   }
 }

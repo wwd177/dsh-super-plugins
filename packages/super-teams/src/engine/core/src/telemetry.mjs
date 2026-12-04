@@ -131,6 +131,9 @@ export function computeCriticalPathMs(tasks = []) {
 function aggregateNormalizedUsage(items = []) {
   let knownCount = 0;
   let unknownCount = 0;
+  let inputKnownCount = 0;
+  let outputKnownCount = 0;
+  let totalKnownCount = 0;
   let inputTokens = 0;
   let cachedInputTokens = 0;
   let cacheKnownCount = 0;
@@ -144,14 +147,23 @@ function aggregateNormalizedUsage(items = []) {
       return;
     }
     knownCount++;
-    if (norm.inputTokens !== null) inputTokens += norm.inputTokens;
+    if (norm.inputTokens !== null) {
+      inputTokens += norm.inputTokens;
+      inputKnownCount++;
+    }
     if (norm.cachedInputTokens !== null) {
       cachedInputTokens += norm.cachedInputTokens;
       cacheKnownCount++;
       if (norm.inputTokens !== null) cacheAwareInputTokens += norm.inputTokens;
     }
-    if (norm.outputTokens !== null) outputTokens += norm.outputTokens;
-    if (norm.totalTokens !== null) totalTokens += norm.totalTokens;
+    if (norm.outputTokens !== null) {
+      outputTokens += norm.outputTokens;
+      outputKnownCount++;
+    }
+    if (norm.totalTokens !== null) {
+      totalTokens += norm.totalTokens;
+      totalKnownCount++;
+    }
   };
 
   for (const item of items) {
@@ -170,11 +182,14 @@ function aggregateNormalizedUsage(items = []) {
   return {
     knownCount,
     unknownCount,
+    inputKnownCount,
+    outputKnownCount,
     cacheKnownCount,
-    inputTokens: knownCount > 0 ? inputTokens : null,
+    totalKnownCount,
+    inputTokens: inputKnownCount > 0 ? inputTokens : null,
     cachedInputTokens: cacheKnownCount > 0 ? cachedInputTokens : null,
-    outputTokens: knownCount > 0 ? outputTokens : null,
-    totalTokens: knownCount > 0 ? totalTokens : null,
+    outputTokens: outputKnownCount > 0 ? outputTokens : null,
+    totalTokens: totalKnownCount > 0 ? totalTokens : null,
     cacheHitRate: (cacheKnownCount > 0 && cacheAwareInputTokens > 0)
       ? Number((Math.min(cachedInputTokens, cacheAwareInputTokens) / cacheAwareInputTokens).toFixed(4))
       : null,
@@ -188,7 +203,11 @@ export function summarizeTeamTelemetry({ team = null, tasks = [], plannerMetrics
   const list = Array.isArray(tasks) ? tasks : [];
   const plannerTurns = Array.isArray(plannerMetrics) ? plannerMetrics : (Array.isArray(team?.plannerMetrics) ? team.plannerMetrics : []);
 
-  const integratorTasks = list.filter(t => t?.executionRole === 'integrator' || t?.revisionOfCandidateId || (Array.isArray(t?.dependsOn) && t.dependsOn.length > 0));
+  const integratorTasks = list.filter(t => (
+    typeof t?.executionRole === 'string' && t.executionRole
+      ? t.executionRole === 'integrator'
+      : Boolean(t?.revisionOfCandidateId)
+  ));
   const workerTasks = list.filter(t => !integratorTasks.includes(t));
 
   let sumQueueMs = 0, sumPrepMs = 0, sumTurnMs = 0, sumVerifyMs = 0;

@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -75,6 +75,7 @@ export function createDshEngineRouter({
   };
   let closing = false;
   let disk = {}, diskRefreshAt = 0, diskFlight = null;
+  const instanceId = randomUUID();
   let changeSeq = 0;
   const changeLog = [];
   const sseClients = new Map();
@@ -235,10 +236,16 @@ export function createDshEngineRouter({
           throw new Error('分页参数无效');
         }
         const clientSessionId = typeof query.sessionId === 'string' && query.sessionId.trim() ? query.sessionId.trim() : null;
+        const requestedInstance = typeof query.instanceId === 'string' && query.instanceId.trim() ? query.instanceId.trim() : null;
+        const reset = rawSince >= 0 && (
+          (requestedInstance !== null && requestedInstance !== instanceId)
+          || rawSince > changeSeq
+        );
+        const effectiveSince = reset ? 0 : rawSince;
         const items = rawSince < 0
           ? []
-          : changeLog.filter(item => item.seq > rawSince && shouldDeliverEvent(item.event, item.payload, clientSessionId));
-        return send(200, { seq: changeSeq, items });
+          : changeLog.filter(item => item.seq > effectiveSince && shouldDeliverEvent(item.event, item.payload, clientSessionId));
+        return send(200, { seq: changeSeq, instanceId, reset, items });
       }
 
       if (req.method === 'GET' && pathname === '/api/stream') {
@@ -254,7 +261,7 @@ export function createDshEngineRouter({
           'Connection': 'keep-alive',
           'X-Accel-Buffering': 'no',
         });
-        res.write(`event: ready\ndata: ${JSON.stringify({ version: ENGINE_VERSION, pid: process.pid, seq: changeSeq })}\n\n`);
+        res.write(`event: ready\ndata: ${JSON.stringify({ version: ENGINE_VERSION, instanceId, pid: process.pid, seq: changeSeq })}\n\n`);
         sseClients.set(res, { sessionId: clientSessionId });
         req.on('close', () => { sseClients.delete(res); });
         return;

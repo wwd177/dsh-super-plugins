@@ -297,7 +297,7 @@ export class Engine extends EventEmitter {
     this.maxConcurrent = maxConcurrent; this.packetBudgetBytes = packetBudgetBytes; this.resultBudgetBytes = resultBudgetBytes;
     this.retryBaseDelayMs = retryBaseDelayMs;
     this.nodePoolPopulator = typeof nodePoolPopulator === 'function' ? nodePoolPopulator : null;
-    this.handles = new Map(); this.closed = false;
+    this.handles = new Map(); this.closed = false; this.closingPromise = null;
     this.recoveryInFlight = new Map();
     this.teamContexts = new Map();
     this.verifying = new Map();
@@ -305,6 +305,7 @@ export class Engine extends EventEmitter {
     this.liveActivity = new Map();
     this.attemptExecutionEnvs = new Map();
     this.attemptTelemetry = new Map();
+    this.deliveryPublishLocks = new Map();
     this.budgetGuard = null;
     this.delivery = new DeliveryService({
       engine: this,
@@ -473,6 +474,33 @@ export class Engine extends EventEmitter {
   _ready() { if (!this.store || this.closed) throw new Error('Engine is not open'); }
   _task(id) { this._ready(); const task = this.store.get(id); if (!task) throw new Error('Task not found'); return task; }
   _team(id) { this._ready(); const team = this.store.team(id); if (!team) throw new Error('Team not found'); return team; }
+  _assertNoActiveDeliveryPublish(teamId, actionLabel = 'modify team scope') {
+    if (!teamId || !this.deliveryPublishLocks.has(teamId)) return;
+    const holder = this.deliveryPublishLocks.get(teamId);
+    throw Object.assign(
+      new Error(`Team ${teamId} has a delivery publish (${holder?.label ?? 'publish'}) currently committing to Git; retry ${actionLabel} after publish completes`),
+      { code: 'TEAM_DELIVERY_IN_PROGRESS', status: 409, teamId, holder },
+    );
+  }
+  acquireDeliveryPublishLock(teamId, { mode = 'full', label = 'publish' } = {}) {
+    if (!teamId) throw new Error('teamId is required to acquire delivery publish lock');
+    if (this.deliveryPublishLocks.has(teamId)) {
+      const holder = this.deliveryPublishLocks.get(teamId);
+      throw Object.assign(
+        new Error(`Team ${teamId} already has an active delivery publish in progress (concurrent branch publish already exists: ${holder?.label ?? 'publish'})`),
+        { code: 'TEAM_DELIVERY_IN_PROGRESS', status: 409, teamId, holder },
+      );
+    }
+    const token = randomUUID();
+    this.deliveryPublishLocks.set(teamId, { token, mode, label, at: now() });
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const cur = this.deliveryPublishLocks.get(teamId);
+      if (cur?.token === token) this.deliveryPublishLocks.delete(teamId);
+    };
+  }
   contextForTeam(teamId) {
     this._team(teamId);
     if (!this.teamContexts.has(teamId)) this.teamContexts.set(teamId, new ContextStore(path.join(this.contextStore.rootDir, 'teams', teamId)));
@@ -689,6 +717,7 @@ export class Engine extends EventEmitter {
   async teamControl(id, action) {
     const team = this._team(id);
     if (!['pause', 'resume', 'cancel'].includes(action)) throw new Error('Unsupported team control action');
+    if (action === 'cancel') this._assertNoActiveDeliveryPublish(id, 'cancel the team');
     if (team.control === 'cancel' && action !== 'cancel') throw new Error('Cancelled teams cannot be resumed or paused');
     if (team.control !== 'cancel') {
       team.control = action === 'resume' ? 'run' : action;
@@ -769,6 +798,7 @@ export class Engine extends EventEmitter {
       }
       const liveTeam = teamId !== undefined ? this._team(teamId) : null;
       if (liveTeam?.control === 'cancel') throw new Error('Cancelled teams cannot accept new tasks');
+      if (teamId) this._assertNoActiveDeliveryPublish(teamId, 'submit a new team task');
       if (liveTeam?.strictContracts) {
         validateContractSpec(input.contract ?? null, { writeScopes: input.writeScopes, checks: input.checks, strictBehavioral: true });
       }
@@ -1574,12 +1604,99 @@ export class Engine extends EventEmitter {
       deliveryBlockReason,
     };
   }
+  _analyzeMergeScope(teamId, selectedTaskIds, selectedExpectations, { enforceForApply = false, allowPartial = false } = {}) {
+    if (this._team(teamId).control === 'cancel') {
+      throw Object.assign(new Error(`Team ${teamId} was cancelled before delivery commit`), { code: 'TEAM_CANCELLED', status: 409, teamId });
+    }
+    const latest = this._analyzeTeamDeliveryCompleteness(teamId);
+    const liveById = new Map(this.store.teamTasks(teamId).map(t => [t.id, t]));
+    for (const exp of selectedExpectations) {
+      const cur = liveById.get(exp.id);
+      if (
+        !cur
+        || cur.state !== 'accepted'
+        || (cur.acceptance?.snapshotId ?? null) !== exp.snapshotId
+        || (cur.attemptId ?? null) !== exp.attemptId
+        || (cur.acceptance?.attemptGeneration ?? cur.attemptGeneration ?? 0) !== (exp.attemptGeneration ?? 0)
+        || (cur.attemptGeneration ?? 0) !== (exp.attemptGeneration ?? 0)
+        || (cur.acceptance?.artifactDigest ?? null) !== exp.artifactDigest
+      ) {
+        throw Object.assign(
+          new Error(`Accepted task ${exp.id} changed or was superseded during merge`),
+          { code: 'MERGE_FENCING_STALE', status: 409, taskId: exp.id },
+        );
+      }
+    }
+    const seenUnaccepted = new Set(latest.unacceptedTasks.map(u => u.taskId));
+    const omitted = [...liveById.values()]
+      .filter(t => !selectedTaskIds.has(t.id) && !seenUnaccepted.has(t.id))
+      .map(t => ({
+        taskId: t.id,
+        title: t.title,
+        state: t.state,
+        blockReason: t.blockReason ?? null,
+        executionUnresolved: Boolean(t.executionUnresolved),
+        dependsOn: Array.isArray(t.dependsOn) ? [...t.dependsOn] : [],
+      }));
+    const unacceptedTasks = [...latest.unacceptedTasks, ...omitted];
+    const isPartial = unacceptedTasks.length > 0;
+    const deliveryBlockReason = latest.inFlightTasks.length > 0
+      ? 'TEAM_EXECUTION_IN_FLIGHT'
+      : (isPartial ? 'INCOMPLETE_TEAM_DELIVERY' : null);
+
+    if (enforceForApply) {
+      if (latest.inFlightTasks.length > 0) {
+        throw Object.assign(
+          new Error(`Refusing merge_apply: ${latest.inFlightTasks.length} team task(s) are still executing or unresolved (${latest.inFlightTasks.slice(0, 4).map(t => `${t.title}[${t.state}]`).join(', ')})`),
+          {
+            code: 'TEAM_EXECUTION_IN_FLIGHT',
+            status: 409,
+            details: {
+              teamId,
+              totalTaskCount: latest.totalTaskCount,
+              acceptedCount: latest.acceptedTasks.length,
+              inFlightTasks: latest.inFlightTasks,
+              unacceptedTasks,
+              missingDownstreamTasks: latest.missingDownstreamTasks,
+            },
+          },
+        );
+      }
+      if (isPartial && allowPartial !== true) {
+        throw Object.assign(
+          new Error(`Refusing merge_apply: ${unacceptedTasks.length} of ${latest.totalTaskCount} team task(s) are not included (${unacceptedTasks.slice(0, 4).map(t => `${t.title}[${t.state}]`).join(', ')}). Complete and accept all required tasks before delivery, or pass allowPartial: true explicitly for an intentional partial branch.`),
+          {
+            code: 'INCOMPLETE_TEAM_DELIVERY',
+            status: 409,
+            details: {
+              teamId,
+              totalTaskCount: latest.totalTaskCount,
+              acceptedCount: latest.acceptedTasks.length,
+              unacceptedTaskCount: unacceptedTasks.length,
+              unacceptedTasks,
+              missingDownstreamTasks: latest.missingDownstreamTasks,
+            },
+          },
+        );
+      }
+    }
+
+    return {
+      ...latest,
+      unacceptedTasks,
+      isPartial,
+      deliveryBlockReason,
+    };
+  }
   async mergeTeam(teamId, { apply = false, branchName = null, integrationCheck = null, candidateId = null, approvalId = null, allowPartial = false } = {}) {
     if (typeof allowPartial !== 'boolean') throw new Error('allowPartial must be a boolean');
     if (candidateId && apply === true) {
       return this.delivery.publishCandidateLocal(teamId, { candidateId, approvalId, branchName });
     }
     const team = this._team(teamId);
+    if (team.control === 'cancel') {
+      throw Object.assign(new Error(`Team ${team.id} is cancelled and cannot merge or publish`), { code: 'TEAM_CANCELLED', status: 409, teamId: team.id });
+    }
     if (team.workspaceMode !== 'git-worktree' || !team.repoPath || !team.baseCommit) {
       throw new Error('merge_preview and merge_apply are only available for workspaceMode="git-worktree" teams');
     }
@@ -1627,48 +1744,78 @@ export class Engine extends EventEmitter {
       }
     }
     const accepted = this._topoSortTasks(completeness.acceptedTasks, { includeRevisionEdges: true });
-    const unaccepted = completeness.unacceptedTasks;
     if (!accepted.length) throw new Error('No accepted git-worktree tasks are ready to merge');
+    const selectedTaskIds = new Set(accepted.map(t => t.id));
+    const selectedExpectations = accepted.map(t => ({
+      id: t.id,
+      snapshotId: t.acceptance?.snapshotId ?? null,
+      attemptId: t.attemptId ?? null,
+      attemptGeneration: t.acceptance?.attemptGeneration ?? t.attemptGeneration ?? 0,
+      artifactDigest: t.acceptance?.artifactDigest ?? null,
+    }));
     const evidenceDir = path.join(this.dataDir, 'merge-evidence', team.id);
     fs.mkdirSync(evidenceDir, { recursive: true });
-    const result = await runTeamMerge({
-      repoPath: team.repoPath,
-      baseCommit: team.baseCommit,
-      teamId: team.id,
-      orderedAcceptedTasks: accepted,
-      dataDir: this.dataDir,
-      integrationCheck: integrationCheck ?? null,
-      sourceStore: integrationCheck?.type === 'node_test' && integrationCheck.sourceId ? this.contextForTeam(team.id) : null,
-      evidenceDir,
-      apply: apply === true,
-      branchName: branchName ?? null,
-      runIntegrationCheck: runStandaloneCheck,
-    });
-    if (apply === true && result.ok === true) {
-      const freshTeam = this._team(team.id);
-      freshTeam.lastMerge = {
-        at: now(),
-        branch: result.branch,
-        ref: result.ref,
-        mergedCommit: result.mergedCommit,
-        baseCommit: result.baseCommit,
-        taskIds: result.appliedTasks.map(t => t.taskId),
-        partial: completeness.isPartial,
-        localBranchOnly: true,
+    let releasePublishLock = null;
+    try {
+      const result = await runTeamMerge({
+        repoPath: team.repoPath,
+        baseCommit: team.baseCommit,
+        teamId: team.id,
+        orderedAcceptedTasks: accepted,
+        dataDir: this.dataDir,
+        integrationCheck: integrationCheck ?? null,
+        sourceStore: integrationCheck?.type === 'node_test' && integrationCheck.sourceId ? this.contextForTeam(team.id) : null,
+        evidenceDir,
+        apply: apply === true,
+        branchName: branchName ?? null,
+        runIntegrationCheck: runStandaloneCheck,
+        beforePublish: apply === true
+          ? () => {
+              const lockRelease = this.acquireDeliveryPublishLock(team.id, {
+                mode: allowPartial ? 'partial' : 'full',
+                label: 'merge_apply',
+              });
+              try {
+                const scope = this._analyzeMergeScope(team.id, selectedTaskIds, selectedExpectations, { enforceForApply: true, allowPartial });
+                releasePublishLock = lockRelease;
+                return scope;
+              } catch (scopeErr) {
+                lockRelease();
+                throw scopeErr;
+              }
+            }
+          : null,
+      });
+      const finalCompleteness = this._analyzeMergeScope(team.id, selectedTaskIds, selectedExpectations, { enforceForApply: false, allowPartial });
+      const unaccepted = finalCompleteness.unacceptedTasks;
+      if (apply === true && result.ok === true) {
+        const freshTeam = this._team(team.id);
+        freshTeam.lastMerge = {
+          at: now(),
+          branch: result.branch,
+          ref: result.ref,
+          mergedCommit: result.mergedCommit,
+          baseCommit: result.baseCommit,
+          taskIds: result.appliedTasks.map(t => t.taskId),
+          partial: finalCompleteness.isPartial,
+          localBranchOnly: true,
+        };
+        this._saveTeam(freshTeam, 'team-merged');
+      }
+      return {
+        ...result,
+        scope: 'local_branch_only',
+        remoteMerged: false,
+        isPartial: finalCompleteness.isPartial,
+        readyForDelivery: result.ok === true && !finalCompleteness.isPartial && finalCompleteness.inFlightTasks.length === 0,
+        deliveryBlockReason: finalCompleteness.deliveryBlockReason,
+        unacceptedTaskCount: unaccepted.length,
+        unacceptedTasks: unaccepted,
+        missingDownstreamTasks: finalCompleteness.missingDownstreamTasks,
       };
-      this._saveTeam(freshTeam, 'team-merged');
+    } finally {
+      releasePublishLock?.();
     }
-    return {
-      ...result,
-      scope: 'local_branch_only',
-      remoteMerged: false,
-      isPartial: completeness.isPartial,
-      readyForDelivery: result.ok === true && !completeness.isPartial && completeness.inFlightTasks.length === 0,
-      deliveryBlockReason: completeness.deliveryBlockReason,
-      unacceptedTaskCount: unaccepted.length,
-      unacceptedTasks: unaccepted,
-      missingDownstreamTasks: completeness.missingDownstreamTasks,
-    };
   }
   // v0.18 共享交付候选、目标门禁、本地发布恢复、基线漂移与只读 PR 对账入口
   previewGoalCriteria(teamId, opts) { return this.delivery.previewGoalCriteria(teamId, opts); }
@@ -2046,6 +2193,11 @@ export class Engine extends EventEmitter {
         result = await handle.completion;
       }
       current = this._current(id, attemptId); if (!current) return;
+      if (result?.usage) {
+        try {
+          for (const alert of watchdog.onUsage(result.usage)) recordWatchdogAlert(alert);
+        } catch {}
+      }
       this.attemptTelemetry.set(attemptId, buildTelemetrySnapshot());
       await this._finish(current, result);
     } catch (error) {
@@ -2700,6 +2852,7 @@ export class Engine extends EventEmitter {
     for (const [key, limit] of [['reason', 2000], ['evidence', 4000]]) if (typeof options[key] !== 'string' || !options[key].trim() || options[key].length > limit) throw new Error(`Abandon ${key} must be non-empty and at most ${limit} characters`);
     if (options.actor !== undefined && (typeof options.actor !== 'string' || !options.actor.trim() || options.actor.length > 200)) throw new Error('Abandon actor must be non-empty and at most 200 characters');
     const task = this._task(id);
+    if (task.teamId) this._assertNoActiveDeliveryPublish(task.teamId, 'abandon a team task');
     if (expectedRevision !== undefined && expectedRevision !== task.revision) throw new Error('Task revision changed; refresh before abandonment');
     if (!task.executionUnresolved || !['unknown', 'paused-unconfirmed', 'cancelled-unconfirmed'].includes(task.state)) throw new Error('Abandon requires an unknown unresolved execution');
     task.abandonment = { at: now(), actor: options.actor?.trim() ?? 'unknown', actorAssurance: 'caller-reported', reason: options.reason.trim(), evidence: options.evidence.trim(), observedRevision: task.revision, versionPinned: expectedRevision !== undefined };
@@ -2761,26 +2914,78 @@ export class Engine extends EventEmitter {
     const task = this._task(id);
     if (task.state === 'abandoned') throw new Error('Abandoned tasks cannot be controlled');
     if (!['pause', 'resume', 'cancel'].includes(action)) throw new Error('Unsupported control action');
+    let restoredRetrySchedule = false;
     if (action === 'resume') {
       if (task.teamId && this._team(task.teamId).control !== 'run') throw new Error('Team must be running before a task can resume');
       if (task.executionUnresolved) throw new Error('Unresolved attempt requires read-only reconciliation before resume');
       if (task.control !== 'pause') throw new Error('Task is not paused');
       task.control = 'run';
-      if (!task.attemptId) task.state = 'queued';
-      else if (task.state === 'paused') {
-        if (task.completionStatus === 'not-started' || ((task.reworkCount ?? 0) > 0 && task.completionStatus === null && task.resultFile === null)) task.state = 'queued';
-        else if (task.resultFile && task.completionStatus === 'completed') { task.verification = await this._verify(task); task.state = task.checks.length ? 'checked' : 'submitted'; }
-        else if (task.completionStatus === 'failed') task.state = 'failed';
-        else throw new Error('Attempt needs explicit retry');
+      if (task.state === 'paused' && task.pausedRetrySchedule?.priorState === 'queued') {
+        task.state = 'queued';
+        task.nextRetryAt = task.pausedRetrySchedule.originalNextRetryAt ?? null;
+        restoredRetrySchedule = true;
+        delete task.pausedRetrySchedule;
+      } else if (!task.attemptId) {
+        task.state = 'queued';
+      } else if (task.state === 'paused') {
+        if (task.completionStatus === 'not-started' || ((task.reworkCount ?? 0) > 0 && task.completionStatus === null && task.resultFile === null)) {
+          task.state = 'queued';
+        } else if (task.resultFile && task.completionStatus === 'completed') {
+          try {
+            task.verification = await this._verify(task);
+            task.state = task.checks.length ? 'checked' : 'submitted';
+            task.error = null;
+            task.artifactDigest = computeArtifactDigest({
+              files: task.verification?.files ?? [],
+              candidateTree: task.verification?.git?.candidateTree ?? null,
+              patchSha256: task.verification?.git?.patchSha256 ?? null,
+              resultSha256: task.resultSha256 ?? null,
+            });
+          } catch (verifyError) {
+            const safeMsg = redactSecretsInText(verifyError.message);
+            task.state = 'failed';
+            task.error = safeMsg;
+            task.artifactDigest = null;
+            task.verification = verifyError.verification ?? {
+              at: now(),
+              status: 'failed',
+              passed: false,
+              files: [],
+              checks: [],
+              error: safeMsg,
+            };
+          }
+        } else if (task.completionStatus === 'failed') {
+          task.state = 'failed';
+        } else {
+          throw new Error('Attempt needs explicit retry');
+        }
       }
     } else {
+      if (task.teamId && action === 'cancel') this._assertNoActiveDeliveryPublish(task.teamId, 'cancel a team task');
       if (task.state === 'accepted') throw new Error('Accepted tasks cannot be controlled');
+      const priorStateBeforeControl = task.state;
+      const priorControlBeforeControl = task.control;
+      const priorNextRetryAt = task.nextRetryAt ?? null;
+      const priorRetryCount = task.retryCount ?? 0;
       task.control = action;
+      if (action === 'pause' && !task.executionUnresolved && priorStateBeforeControl === 'queued' && (priorNextRetryAt !== null || priorRetryCount > 0)) {
+        task.pausedRetrySchedule = {
+          priorState: 'queued',
+          retryCount: priorRetryCount,
+          originalNextRetryAt: priorNextRetryAt,
+          pausedAt: now(),
+        };
+      } else if (action === 'pause' && !task.executionUnresolved && priorControlBeforeControl === 'pause' && priorStateBeforeControl === 'paused' && task.pausedRetrySchedule?.priorState === 'queued') {
+        // 幂等重复 pause（含团队级二次暂停）：保留已持久化的自动重试计划
+      } else {
+        delete task.pausedRetrySchedule;
+      }
       if (task.executionUnresolved) task.state = executing.has(task.state) ? (action === 'pause' ? 'pausing' : 'cancelling') : (action === 'pause' ? 'paused-unconfirmed' : 'cancelled-unconfirmed');
       else task.state = action === 'pause' ? 'paused' : 'cancelled';
     }
     if (this._task(id).revision !== task.revision) throw new Error('Task changed during control; retry required');
-    task.nextRetryAt = null;
+    if (!restoredRetrySchedule) task.nextRetryAt = null;
     if (action === 'pause' && originTeamId === task.teamId && originTeamId) task.teamPauseOrigin = { teamId: originTeamId, priorControl: 'run' };
     else delete task.teamPauseOrigin;
     const value = this._save(task, `control-${action}`);
@@ -2808,7 +3013,7 @@ export class Engine extends EventEmitter {
     if (task.teamId && this._team(task.teamId).control !== 'run') throw new Error('Team must be running before retry');
     if (task.executionUnresolved || executing.has(task.state)) throw new Error('Cannot retry an unresolved execution');
     if (!['failed', 'cancelled', 'blocked'].includes(task.state)) throw new Error('Task is not eligible for explicit retry');
-    task.control = 'run'; task.state = 'queued'; task.error = null; task.runtimeError = null; task.retryCount = 0; task.nextRetryAt = null; delete task.conflictDependencyVersions;
+    task.control = 'run'; task.state = 'queued'; task.error = null; task.runtimeError = null; task.retryCount = 0; task.nextRetryAt = null; delete task.pausedRetrySchedule; delete task.conflictDependencyVersions;
     return this._save(task, 'explicit-retry');
   }
   rework(id, options = {}) {
@@ -2818,6 +3023,7 @@ export class Engine extends EventEmitter {
     if (typeof options.feedback !== 'string' || !options.feedback.trim() || options.feedback.length > 4000) throw new Error('Rework feedback must be non-empty and at most 4000 characters');
     if (options.actor !== undefined && (typeof options.actor !== 'string' || !options.actor.trim() || options.actor.length > 200)) throw new Error('Rework actor must be non-empty and at most 200 characters');
     const task = this._task(id);
+    if (task.teamId) this._assertNoActiveDeliveryPublish(task.teamId, 'request rework on a team task');
     if (expectedRevision !== undefined && expectedRevision !== task.revision) throw new Error('Task revision changed; refresh before requesting rework');
     if (task.teamId && this._team(task.teamId).control === 'cancel') throw new Error('Cancelled teams cannot request rework');
     if (task.executionUnresolved || executing.has(task.state)) throw new Error('Cannot rework an unresolved execution');
@@ -2844,7 +3050,7 @@ export class Engine extends EventEmitter {
     task.control = task.teamId && this._team(task.teamId).control === 'pause' ? 'pause' : 'run';
     task.state = task.control === 'pause' ? 'paused' : 'queued';
     if (task.control === 'pause' && task.teamId) task.teamPauseOrigin = { teamId: task.teamId, priorControl: 'run' };
-    task.error = null; task.runtimeError = null; task.verification = null; task.summary = null; task.resultFile = null; task.resultSha256 = null; task.completionStatus = null; task.usage = null; task.startedAt = null; task.finishedAt = null; task.durationMs = null; task.recovery = null; task.recoveryTerminal = null; task.durationTimedOut = false; delete task.lastSafeCheckpoint; delete task.artifacts; delete task.acceptance; delete task.conflictDependencyVersions; delete task.autoAcceptBlockedReason;
+    task.error = null; task.runtimeError = null; task.verification = null; task.summary = null; task.resultFile = null; task.resultSha256 = null; task.completionStatus = null; task.usage = null; task.startedAt = null; task.finishedAt = null; task.durationMs = null; task.recovery = null; task.recoveryTerminal = null; task.durationTimedOut = false; delete task.pausedRetrySchedule; delete task.lastSafeCheckpoint; delete task.artifacts; delete task.acceptance; delete task.conflictDependencyVersions; delete task.autoAcceptBlockedReason;
     this.liveActivity.delete(task.id);
     const saved = this._save(task, 'rework-requested', { reworkCount: task.reworkCount, escalatableFailureCount: task.escalatableFailureCount, actor });
     if (task.control === 'run') this.runDue().catch(() => {});
@@ -3034,16 +3240,35 @@ export class Engine extends EventEmitter {
     return { teamId, available: true, repoMap: team.repoMap };
   }
   async close() {
-    if (this.closed) return;
-    this.closed = true; clearInterval(this.timer);
-    await Promise.allSettled(this.verifying.values());
-    if (this.pumping) await this.pumping.catch(() => {});
-    if (this.store) {
-      for (const task of this.store.tasks()) if (executing.has(task.state)) { task.state = 'unknown'; task.executionUnresolved = true; task.error = 'Engine closed before execution was resolved'; this._save(task, 'close-unknown'); }
-      await this.delivery.close().catch(() => {});
-      await this.adapter.close().catch(() => {});
-      await this.nativeAdapter?.close().catch(() => {});
-      this.store.close(); this.store = null;
+    if (this.closingPromise) return this.closingPromise;
+    if (this.closed && this.componentsClosed) {
+      if (this.store) {
+        this.store.close();
+        this.store = null;
+      }
+      return;
+    }
+    this.closingPromise = (async () => {
+      this.closed = true; clearInterval(this.timer);
+      await Promise.allSettled(this.verifying.values());
+      if (this.pumping) await this.pumping.catch(() => {});
+      if (this.store) {
+        if (!this.componentsClosed) {
+          if (this.store.db) {
+            for (const task of this.store.tasks()) if (executing.has(task.state)) { task.state = 'unknown'; task.executionUnresolved = true; task.error = 'Engine closed before execution was resolved'; this._save(task, 'close-unknown'); }
+          }
+          await this.delivery.close().catch(() => {});
+          await this.adapter.close().catch(() => {});
+          await this.nativeAdapter?.close().catch(() => {});
+          this.componentsClosed = true;
+        }
+        this.store.close(); this.store = null;
+      }
+    })();
+    try {
+      return await this.closingPromise;
+    } finally {
+      this.closingPromise = null;
     }
   }
 }
