@@ -9,6 +9,7 @@ import { freezeSnapshot, readSnapshot, verifySnapshot, copySnapshot, readSnapsho
 import { VALID_PRIORITIES, analyzeTaskGraph, rankReadyCandidates, serializeTaskGraph, taskScopesOverlap } from './scheduler.mjs';
 import {
   exportCandidateForTesting,
+  listCommitFiles,
   prepareAttemptWorktree,
   readVerifiedGitPatch,
   removeAttemptWorktree,
@@ -22,6 +23,7 @@ import { buildRepoMap } from './core/src/repo-map.mjs';
 import { createStallWatchdog } from './core/src/stall-watchdog.mjs';
 import { normalizeTokenUsage, summarizeTeamTelemetry } from './core/src/telemetry.mjs';
 import { DeliveryService } from './core/src/delivery-service.mjs';
+import { freezeGoalCriteria } from './core/src/goal-criteria.mjs';
 import { BudgetGuard, normalizeBudgetConfig } from './core/src/budget-guard.mjs';
 import { killProcessTree, redactSecretsInText } from './core/src/process-isolation.mjs';
 import { compileContractPacket, validateContractSpec, validateTeamContracts } from './core/src/contract-spec.mjs';
@@ -32,6 +34,7 @@ import {
   classifyAttemptFailure,
   computeArtifactDigest,
   computeAttemptPreimageHash,
+  diagnoseSnapshotImportFailure,
   extractMinimalFailureDigest,
   verifySafeCheckpointRecord,
 } from './core/src/attempt-fencing.mjs';
@@ -53,11 +56,79 @@ const MAX_AUTO_RECOVERY_TRIES = 12;
 const teamPreserved = new Set(['accepted', 'checked', 'submitted', 'failed', 'cancelled', 'abandoned']);
 const memberStatePriority = ['unknown', 'paused-unconfirmed', 'cancelled-unconfirmed', 'failed', 'running', 'dispatching', 'pausing', 'cancelling', 'submitted', 'checked', 'blocked', 'queued', 'paused', 'cancelled', 'accepted'];
 const countsOf = tasks => tasks.reduce((counts, task) => { counts[task.state] = (counts[task.state] ?? 0) + 1; return counts; }, {});
-const taskSummaryFields = ['id', 'title', 'teamId', 'memberId', 'sessionId', 'teamPauseOrigin', 'revision', 'state', 'blockReason', 'control', 'dependsOn', 'difficulty', 'priority', 'writeScopes', 'autoAccept', 'maxRetries', 'retryCount', 'nextRetryAt', 'workspaceMode', 'attemptStartCommit', 'revisionOfCandidateId', 'affectedTaskIds', 'cwd', 'threadId', 'turnId', 'attemptId', 'attemptGeneration', 'attemptPreimageHash', 'artifactDigest', 'escalatableFailureCount', 'escalationCount', 'lastFailureCategory', 'model', 'effort', 'modelReason', 'modelRouting', 'executionRole', 'checkpointResume', 'retryOnVerificationFailure', 'worktreeAcceleration', 'accelerationStatus', 'summary', 'error', 'runtimeError', 'completionStatus', 'executionUnresolved', 'reworkCount', 'reworkFeedback', 'startedAt', 'finishedAt', 'durationMs', 'usage', 'createdAt', 'updatedAt'];
+const taskSummaryFields = ['id', 'title', 'teamId', 'memberId', 'sessionId', 'teamPauseOrigin', 'revision', 'state', 'blockReason', 'control', 'dependsOn', 'difficulty', 'priority', 'writeScopes', 'autoAccept', 'maxRetries', 'retryCount', 'nextRetryAt', 'workspaceMode', 'attemptStartCommit', 'revisionOfCandidateId', 'affectedTaskIds', 'cwd', 'threadId', 'turnId', 'attemptId', 'attemptGeneration', 'attemptPreimageHash', 'artifactDigest', 'escalatableFailureCount', 'escalationCount', 'lastFailureCategory', 'model', 'effort', 'modelReason', 'modelRouting', 'executionRole', 'checkpointResume', 'retryOnVerificationFailure', 'worktreeAcceleration', 'accelerationStatus', 'summary', 'error', 'runtimeError', 'completionStatus', 'executionUnresolved', 'reworkCount', 'reworkFeedback', 'attemptTelemetryLedger', 'reworkHistory', 'normalizedUsage', 'phaseTimings', 'acceptance', 'snapshotImportDiagnostic', 'startedAt', 'finishedAt', 'durationMs', 'usage', 'createdAt', 'updatedAt'];
 const taskSummary = (task, liveActivity = null) => ({
   ...Object.fromEntries(taskSummaryFields.map(key => [key, task[key]])),
   ...(liveActivity ? { lastActivity: liveActivity } : {}),
 });
+function normalizePosixRelPath(value) {
+  return String(value ?? '').trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+}
+function computeRepoImportHint(repoRelPath, writeScopes = []) {
+  const cleanRepo = normalizePosixRelPath(repoRelPath);
+  if (!cleanRepo) return null;
+  if (Array.isArray(writeScopes) && writeScopes.length === 1) {
+    const scope = normalizePosixRelPath(writeScopes[0]);
+    if (scope && !scope.includes('*') && /\.[A-Za-z0-9]+$/.test(scope) && scope.includes('/')) {
+      let rel = path.posix.relative(path.posix.dirname(scope), cleanRepo);
+      if (!rel.startsWith('.')) rel = `./${rel}`;
+      return rel;
+    }
+  }
+  return `./${cleanRepo}`;
+}
+function buildDependencySections(manifests, { workspaceMode = 'isolated' } = {}) {
+  if (!manifests.length) return [];
+  const hasWorktreeRepoPaths = workspaceMode === 'git-worktree'
+    && manifests.some(m => (m.artifacts ?? []).some(a => a.repoPath));
+  const instructions = hasWorktreeRepoPaths
+    ? '\n\nACCEPTED DEPENDENCY EVIDENCE (GIT-WORKTREE DUAL PATHS)\nEach following JSON line is one complete accepted upstream dependency record. Notice the two distinct path roles:\n1) PRODUCTION CODE IMPORTS: For any upstream module already committed in your Git worktree (`inWorktree: true` with `repoPath` / `importHint`), import/require it directly by its repository path relative to your code (e.g., `importHint`, resolving paths relative to `.` / your file inside this repo worktree). Clean export verification deletes `dependencies/`, so NEVER import or require `dependencies/<id>/artifacts/...` in product code or tests.\n2) VERIFICATION SNAPSHOT ONLY: `snapshotPath` (`dependencies/<id>/artifacts/...`, mirrored at `path` for compatibility) points to the read-only hash-verified evidence snapshot materialized only for your pre-run inspection and SHA-256 verification. Never import those snapshot paths in code.\n'
+    : '\n\nACCEPTED DEPENDENCY EVIDENCE\nEach following JSON line is one complete dependency record. Read the complete files at these paths relative to this attempt workspace, verifying their SHA-256 against each record. The engine validates these same copied bytes before execution. These copies remain writable and are not a strong sandbox or an immutable store. Never fall back to parent live paths. Full results are also available through engine_evidence kind=result or CLI result using the referenced parent id; the bounded summary is not a semantic equivalence guarantee.\n';
+  return [
+    { id: 'dependencies:instructions', text: instructions },
+    ...manifests.map(manifest => ({ id: `dependency:${manifest.id}`, text: JSON.stringify(manifest) + '\n' })),
+  ];
+}
+function normalizeGoalCriteriaInput(rawInput, { teamGoal, plan = undefined } = {}) {
+  if (!rawInput || typeof rawInput !== 'object' || Array.isArray(rawInput)) {
+    throw new Error('goalCriteria must be an object');
+  }
+  const rawGoal = rawInput.rawGoal !== undefined && rawInput.rawGoal !== null
+    ? String(rawInput.rawGoal)
+    : teamGoal;
+  if (typeof rawGoal !== 'string' || !rawGoal.trim()) {
+    throw new Error('goalCriteria.rawGoal must be a non-empty string');
+  }
+  const criteria = rawInput.criteria === undefined ? [] : rawInput.criteria;
+  const dispositions = rawInput.dispositions === undefined ? [] : rawInput.dispositions;
+  if (!Array.isArray(criteria) || criteria.length > 32) {
+    throw new Error('goalCriteria.criteria must be an array of at most 32 items');
+  }
+  if (!Array.isArray(dispositions) || dispositions.length > 32) {
+    throw new Error('goalCriteria.dispositions must be an array of at most 32 items');
+  }
+  const validKeys = plan ? new Set(plan.map(p => p.key)) : null;
+  for (const item of criteria) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error('Each item in goalCriteria.criteria must be an object');
+    }
+    if (item.taskKey !== undefined && item.taskKey !== null) {
+      if (typeof item.taskKey !== 'string' || !item.taskKey.trim()) {
+        throw new Error('goalCriteria criterion taskKey must be a non-empty string');
+      }
+      if (!validKeys) {
+        throw new Error('goalCriteria criterion taskKey requires tasks plan (use action=prepare)');
+      }
+      if (!validKeys.has(item.taskKey.trim())) {
+        throw new Error(`Unknown taskKey "${item.taskKey}" in goalCriteria`);
+      }
+    }
+  }
+  const confirmedBy = typeof rawInput.confirmedBy === 'string' && rawInput.confirmedBy.trim()
+    ? rawInput.confirmedBy.trim()
+    : 'team-prepare';
+  return { rawGoal, criteria, dispositions, confirmedBy };
+}
 function summarizeHostEvent(raw) {
   const method = raw?.method;
   const params = raw?.params ?? {};
@@ -197,6 +268,7 @@ function materializeInlineChecks(checks, contextStore) {
       label: `inline-node-test:${check.path}`.slice(0, 120),
     });
     const out = { type: 'node_test', path: check.path, sourceId: saved.id, sha256: saved.sha256 };
+    if (check.id !== undefined) out.id = String(check.id).trim();
     if (check.timeoutMs !== undefined) out.timeoutMs = check.timeoutMs;
     return out;
   });
@@ -243,6 +315,8 @@ function newTask(input, team, id = randomUUID()) {
     eventLogStats: null,
     watchdogAlerts: [],
     attemptTelemetryLedger: [],
+    reworkHistory: [],
+    snapshotImportDiagnostic: null,
     createdAt: now(),
     updatedAt: now(),
   };
@@ -520,7 +594,7 @@ export class Engine extends EventEmitter {
       maxConcurrent: payload.maxConcurrent ?? payload.maxInFlight ?? this.maxConcurrent,
     });
   }
-  createTeam({ requestId, name, goal, members, tasks, sessionId, workspaceMode = 'isolated', repoPath, budget, allowedRemoteRepos, contextSliceMode, prefixCacheMode, autoRepoMap, strictContracts, modelPolicy, checkpointResume, retryOnVerificationFailure, worktreeAcceleration }) {
+  createTeam({ requestId, name, goal, members, tasks, sessionId, workspaceMode = 'isolated', repoPath, budget, allowedRemoteRepos, contextSliceMode, prefixCacheMode, autoRepoMap, strictContracts, modelPolicy, checkpointResume, retryOnVerificationFailure, worktreeAcceleration, goalCriteria }) {
     this._ready();
     if ([requestId, name, goal].some(value => typeof value !== 'string' || !value.trim())) throw new Error('Team requestId, name and goal are required');
     if (name.length > 200 || goal.length > 16000) throw new Error('Team name or goal exceeds the supported length');
@@ -567,6 +641,9 @@ export class Engine extends EventEmitter {
       ...(workspaceMode === 'git-worktree' ? { workspaceMode, repoPath: gitRepo.repoPath } : {}),
     };
     const plan = tasks === undefined ? undefined : teamPlan(tasks, input.members, this.contextStore, { strictContracts: strictContracts === true });
+    const normalizedGoalCriteria = goalCriteria !== undefined && goalCriteria !== null
+      ? normalizeGoalCriteriaInput(goalCriteria, { teamGoal: goal, plan })
+      : null;
     const fingerprint = hash(JSON.stringify(canonical({
       ...(plan === undefined ? input : { ...input, tasks: plan }),
       ...(normalizedBudget ? { budget: normalizedBudget } : {}),
@@ -579,6 +656,7 @@ export class Engine extends EventEmitter {
       ...(checkpointResume !== undefined && checkpointResume !== null ? { checkpointResume } : {}),
       ...(retryOnVerificationFailure !== undefined && retryOnVerificationFailure !== null ? { retryOnVerificationFailure } : {}),
       ...(normalizedAccel ? { worktreeAcceleration: normalizedAccel } : {}),
+      ...(normalizedGoalCriteria ? { goalCriteria: normalizedGoalCriteria } : {}),
     })));
     const prior = this.store.teamRequest(requestId);
     if (prior) {
@@ -613,8 +691,9 @@ export class Engine extends EventEmitter {
     };
     let planned = [];
     let teamStore = null;
+    let taskIds = new Map();
     if (plan !== undefined) {
-      const taskIds = new Map(plan.map(({ key }) => [key, randomUUID()]));
+      taskIds = new Map(plan.map(({ key }) => [key, randomUUID()]));
       const memberIds = new Map(team.members.map(({ name, id }) => [name, id]));
       const ensureTeamStore = () => {
         if (!teamStore) {
@@ -651,10 +730,36 @@ export class Engine extends EventEmitter {
         return created;
       });
     }
+    let frozenGoalCriteria = null;
+    if (normalizedGoalCriteria) {
+      const resolvedCriteria = normalizedGoalCriteria.criteria.map(crit => {
+        const { taskKey, ...rest } = crit;
+        if (taskKey !== undefined && taskKey !== null) {
+          const mappedId = taskIds.get(taskKey.trim());
+          if (!mappedId) throw new Error(`Unknown taskKey "${taskKey}" in goalCriteria`);
+          if (rest.taskId && rest.taskId !== mappedId) {
+            throw new Error(`goalCriteria criterion specifies conflicting taskKey "${taskKey}" and taskId "${rest.taskId}"`);
+          }
+          return { ...rest, taskId: mappedId };
+        }
+        return rest;
+      });
+      frozenGoalCriteria = freezeGoalCriteria({
+        teamId: team.id,
+        rawGoal: normalizedGoalCriteria.rawGoal,
+        criteria: resolvedCriteria,
+        dispositions: normalizedGoalCriteria.dispositions,
+        confirmedBy: normalizedGoalCriteria.confirmedBy,
+        priorRevision: 0,
+      });
+      team.criteriaRevision = frozenGoalCriteria.revision;
+      team.criteriaGateHash = frozenGoalCriteria.gateHash;
+    }
     let changes;
     try {
       changes = this.store.transaction(() => {
         this.store.saveTeam(team);
+        if (frozenGoalCriteria) this.store.saveGoalCriteria(frozenGoalCriteria);
         if (normalizedBudget) this.budgetGuard.configureTeamBudget(team.id, normalizedBudget);
         this.store.addTeamRequest(requestId, fingerprint, team.id);
         return planned.map(task => this._writeChange(task, 'submitted-to-queue'));
@@ -677,7 +782,14 @@ export class Engine extends EventEmitter {
   getTeam(id) {
     const team = this._team(id);
     const rawTasks = this.store.teamTasks(id);
-    const tasks = rawTasks.map(task => taskSummary(task, this.liveActivity.get(task.id) ?? null));
+    const nonHostEventsById = this._collectTeamNonHostEvents(rawTasks);
+    const tasks = rawTasks.map(task => {
+      const attemptHistory = this._buildTaskAttemptHistory(task, nonHostEventsById.get(task.id) ?? []);
+      return {
+        ...taskSummary(task, this.liveActivity.get(task.id) ?? null),
+        ...(attemptHistory.length > 0 ? { attemptHistory } : {}),
+      };
+    });
     const graph = serializeTaskGraph(analyzeTaskGraph(rawTasks));
     const members = team.members.map(member => {
       const assigned = tasks.filter(task => task.memberId === member.id);
@@ -704,6 +816,7 @@ export class Engine extends EventEmitter {
       deliveryStreams: this.store.teamDeliveryStreams(id),
       envRecipes: this.store.teamEnvRecipes(id),
       budget: this.budgetGuard ? this.budgetGuard.getLedger(id) : null,
+      telemetry: this._buildTeamTelemetry(team, rawTasks, nonHostEventsById),
     };
   }
   getTeamGraph(id) {
@@ -715,11 +828,21 @@ export class Engine extends EventEmitter {
     return this.store.teams().map(({ id, name, control, archived, workspaceMode, baseCommit, lastMerge, revision, createdAt, updatedAt, members }) => ({ id, name, control, archived: Boolean(archived), workspaceMode: workspaceMode ?? 'isolated', ...(baseCommit ? { baseCommit } : {}), ...(lastMerge ? { lastMerge } : {}), revision, createdAt, updatedAt, memberCount: members.length, counts: counts.get(id) ?? {} }));
   }
   async teamControl(id, action) {
-    const team = this._team(id);
+    let team = this._team(id);
     if (!['pause', 'resume', 'cancel'].includes(action)) throw new Error('Unsupported team control action');
-    if (action === 'cancel') this._assertNoActiveDeliveryPublish(id, 'cancel the team');
     if (team.control === 'cancel' && action !== 'cancel') throw new Error('Cancelled teams cannot be resumed or paused');
-    if (team.control !== 'cancel') {
+    if (action === 'cancel') {
+      const releaseCancelLock = this.acquireDeliveryPublishLock(id, { mode: 'cancel', label: 'team_control_cancel' });
+      try {
+        team = this._team(id);
+        if (team.control !== 'cancel') {
+          team.control = 'cancel';
+          this._saveTeam(team, `team-control-${action}`);
+        }
+      } finally {
+        releaseCancelLock();
+      }
+    } else if (team.control !== 'cancel') {
       team.control = action === 'resume' ? 'run' : action;
       this._saveTeam(team, `team-control-${action}`);
     }
@@ -848,7 +971,12 @@ export class Engine extends EventEmitter {
   get(id) {
     const task = this._task(id);
     const live = this.liveActivity.get(id);
-    return live ? { ...task, lastActivity: live } : task;
+    const attemptHistory = this._buildTaskAttemptHistory(task, this._collectNonHostEventsForTask(id));
+    return {
+      ...task,
+      attemptHistory,
+      ...(live ? { lastActivity: live } : {}),
+    };
   }
   unresolvedTasks() { this._ready(); return this.store.unresolvedTasks(); }
   status(unresolved = this.unresolvedTasks()) {
@@ -1244,12 +1372,36 @@ export class Engine extends EventEmitter {
         if (isWorktree && dependencyContext.snapshots.length && await treeContainsTopLevelPath({ cwd, commit: attemptStartCommit, name: 'dependencies' })) {
           throw new Error('Git repository already contains a tracked top-level "dependencies" directory; cannot materialize dependency evidence');
         }
+        if (isWorktree && dependencyContext.snapshots.length > 0 && attemptStartCommit) {
+          const worktreeFiles = await listCommitFiles({ cwd, commit: attemptStartCommit });
+          this._enrichDependencyContextForWorktree(dependencyContext, task, worktreeFiles);
+        }
         const contextManifest = sourceIds.length ? context.materializeSources(sourceIds, cwd) : null;
         if (contextManifest) engineMaterializedDirs.push('context-sources');
         const dependencyManifest = await this._materializeDependencies(dependencyContext, cwd);
         if (dependencyContext.snapshots.length) engineMaterializedDirs.push('dependencies');
         this._assertDependencyBindings(task, dependencyContext.versions);
-        const packet = contextManifest ? context.buildPacket({ goal, requiredSections, sharedPrefixSections, prefixCacheMode: slicePrefixMode, sourceIds, budgetBytes: this.packetBudgetBytes, manifest: contextManifest, optionalDocumentCapBytes }) : plannedPacket;
+        const needsPacketRebuild = Boolean(contextManifest) || (isWorktree && dependencyContext.snapshots.length > 0);
+        const packet = needsPacketRebuild
+          ? context.buildPacket({
+              goal,
+              requiredSections: [
+                { id: 'team', text: assignment },
+                { id: 'write-scopes', text: scopeSection },
+                ...(task.contract ? [{ id: 'contract', text: compileContractPacket(task.contract, { checks: task.checks }) }] : []),
+                ...dependencyContext.sections,
+                { id: 'retry-digest', text: retryDigestSection },
+                { id: 'rework', text: reworkSection },
+                { id: 'checks', text: acceptance },
+              ].filter(section => section.text),
+              sharedPrefixSections,
+              prefixCacheMode: slicePrefixMode,
+              sourceIds,
+              budgetBytes: this.packetBudgetBytes,
+              manifest: contextManifest ?? undefined,
+              optionalDocumentCapBytes,
+            })
+          : plannedPacket;
 
         let execEnvBundle = null;
         if (accelerationStatus?.mode === 'ancestor-pool' && poolWorktreeParent) {
@@ -1690,12 +1842,12 @@ export class Engine extends EventEmitter {
   }
   async mergeTeam(teamId, { apply = false, branchName = null, integrationCheck = null, candidateId = null, approvalId = null, allowPartial = false } = {}) {
     if (typeof allowPartial !== 'boolean') throw new Error('allowPartial must be a boolean');
-    if (candidateId && apply === true) {
-      return this.delivery.publishCandidateLocal(teamId, { candidateId, approvalId, branchName });
-    }
     const team = this._team(teamId);
     if (team.control === 'cancel') {
       throw Object.assign(new Error(`Team ${team.id} is cancelled and cannot merge or publish`), { code: 'TEAM_CANCELLED', status: 409, teamId: team.id });
+    }
+    if (candidateId && apply === true) {
+      return this.delivery.publishCandidateLocal(teamId, { candidateId, approvalId, branchName });
     }
     if (team.workspaceMode !== 'git-worktree' || !team.repoPath || !team.baseCommit) {
       throw new Error('merge_preview and merge_apply are only available for workspaceMode="git-worktree" teams');
@@ -1826,6 +1978,10 @@ export class Engine extends EventEmitter {
     if (opts?.allowPartial !== undefined && typeof opts.allowPartial !== 'boolean') {
       throw new Error('allowPartial must be a boolean');
     }
+    const team = this._team(teamId);
+    if (team.control === 'cancel') {
+      throw Object.assign(new Error(`Team ${team.id} is cancelled and cannot create delivery candidate`), { code: 'TEAM_CANCELLED', status: 409, teamId: team.id });
+    }
     if (opts?.taskIds !== undefined && opts?.taskIds !== null) {
       if (!Array.isArray(opts.taskIds)) {
         throw Object.assign(new Error('taskIds must be an array of task IDs when provided'), { code: 'INVALID_TASK_IDS' });
@@ -1919,7 +2075,10 @@ export class Engine extends EventEmitter {
   listEnvRecipes(teamId) { return this.delivery.listEnvRecipes(teamId); }
   getIsolationPosture() { return this.delivery.getIsolationPosture(); }
   async _dependencyContext(task) {
+    const team = task.teamId ? this._team(task.teamId) : null;
+    const workspaceMode = team?.workspaceMode ?? 'isolated';
     const versions = [], sourceIds = [], manifests = [], snapshots = [];
+    const rawFilePathsByDep = new Map();
     for (const id of task.dependsOn) {
       const parent = this.store.get(id);
       if (parent?.state !== 'accepted') throw new Error('Dependency acceptance changed before dispatch');
@@ -1930,16 +2089,74 @@ export class Engine extends EventEmitter {
       const version = { id, snapshotId: parent.acceptance.snapshotId };
       versions.push(version);
       const prefix = `dependencies/${id}`;
-      manifests.push({ ...version, attemptId: parent.attemptId,
+      rawFilePathsByDep.set(id, snapshot.manifest.files.map(file => normalizePosixRelPath(file.path)));
+      manifests.push({
+        ...version,
+        attemptId: parent.attemptId,
+        ...(parent.title ? { title: parent.title } : {}),
         result: snapshot.manifest.result ? { path: `${prefix}/result.txt`, ...snapshot.manifest.result, evidence: { kind: 'result', id } } : null,
-        artifacts: snapshot.manifest.files.map(file => ({ ...file, path: `${prefix}/artifacts/${file.path}` })),
+        artifacts: snapshot.manifest.files.map(file => ({
+          ...file,
+          snapshotPath: `${prefix}/artifacts/${file.path}`,
+          path: `${prefix}/artifacts/${file.path}`,
+        })),
         hostCompletionStatus: parent.acceptance.hostCompletionStatus ?? parent.completionStatus ?? null,
-        acknowledgeHostFailure: parent.acceptance.acknowledgeHostFailure === true, reason: parent.acceptance.reason ?? null,
-        versionPinned: typeof parent.acceptance.versionPinned === 'boolean' ? parent.acceptance.versionPinned : null, acceptedAt: parent.acceptance.at, summary: bounded(parent.summary?.text ?? '', 1024) });
+        acknowledgeHostFailure: parent.acceptance.acknowledgeHostFailure === true,
+        reason: parent.acceptance.reason ?? null,
+        versionPinned: typeof parent.acceptance.versionPinned === 'boolean' ? parent.acceptance.versionPinned : null,
+        acceptedAt: parent.acceptance.at,
+        summary: bounded(parent.summary?.text ?? '', 1024),
+      });
     }
     this._assertDependencyBindings(task, versions);
-    const sections = manifests.length ? [{ id: 'dependencies:instructions', text: '\n\nACCEPTED DEPENDENCY EVIDENCE\nEach following JSON line is one complete dependency record. Read the complete files at these paths relative to this attempt workspace, verifying their SHA-256 against each record. The engine validates these same copied bytes before execution. These copies remain writable and are not a strong sandbox or an immutable store. Never fall back to parent live paths. Full results are also available through engine_evidence kind=result or CLI result using the referenced parent id; the bounded summary is not a semantic equivalence guarantee.\n' }, ...manifests.map(manifest => ({ id: `dependency:${manifest.id}`, text: JSON.stringify(manifest) + '\n' }))] : [];
-    return { versions, sourceIds, snapshots, manifests, sections, text: sections.map(section => section.text).join('') };
+    const sections = buildDependencySections(manifests, { workspaceMode });
+    return {
+      versions,
+      sourceIds,
+      snapshots,
+      manifests,
+      rawFilePathsByDep,
+      repoMappings: [],
+      sections,
+      text: sections.map(section => section.text).join(''),
+    };
+  }
+  _enrichDependencyContextForWorktree(dependencyContext, task, worktreeFiles) {
+    const fileSet = worktreeFiles instanceof Set ? worktreeFiles : new Set(worktreeFiles ?? []);
+    const repoMappings = [];
+    for (const manifest of dependencyContext.manifests ?? []) {
+      const rawPaths = dependencyContext.rawFilePathsByDep?.get(manifest.id) ?? [];
+      manifest.artifacts = (manifest.artifacts ?? []).map((artifact, idx) => {
+        const rawRel = rawPaths[idx] ?? normalizePosixRelPath(String(artifact.snapshotPath ?? artifact.path ?? '').replace(/^dependencies\/[^/]+\/artifacts\//, ''));
+        const inWorktree = Boolean(rawRel && fileSet.has(rawRel));
+        const snapPath = artifact.snapshotPath ?? artifact.path;
+        if (!inWorktree) {
+          return {
+            ...artifact,
+            snapshotPath: snapPath,
+            inWorktree: false,
+          };
+        }
+        const importHint = computeRepoImportHint(rawRel, task?.writeScopes);
+        repoMappings.push({
+          dependencyTaskId: manifest.id,
+          snapshotPath: snapPath,
+          repoPath: rawRel,
+          importHint,
+        });
+        return {
+          ...artifact,
+          snapshotPath: snapPath,
+          repoPath: rawRel,
+          inWorktree: true,
+          importHint,
+        };
+      });
+    }
+    dependencyContext.repoMappings = repoMappings;
+    dependencyContext.sections = buildDependencySections(dependencyContext.manifests, { workspaceMode: 'git-worktree' });
+    dependencyContext.text = dependencyContext.sections.map(section => section.text).join('');
+    return dependencyContext;
   }
   async _materializeDependencies(context, cwd) {
     const files = [];
@@ -1954,7 +2171,10 @@ export class Engine extends EventEmitter {
         files.push({ path: entry.path, sha256: hash(entry.data), bytes: entry.data.length });
       }
     }
-    const manifest = { files };
+    const manifest = {
+      files,
+      ...(context.repoMappings?.length ? { repoMappings: clone(context.repoMappings) } : {}),
+    };
     await this._assertDependencyCopies({ cwd, dependencyManifest: manifest });
     return manifest;
   }
@@ -2213,10 +2433,19 @@ export class Engine extends EventEmitter {
           attemptId: current.attemptId,
           attemptGeneration: current.attemptGeneration ?? 0,
           outcome: error.executionNotStarted ? 'not-started' : 'error',
+          startedAt: current.startedAt ?? null,
+          finishedAt: now(),
+          error: error.message ?? null,
+          completionStatus: error.executionNotStarted ? 'not-started' : null,
+          verificationPassed: null,
+          verificationStatus: null,
+          failedChecks: [],
+          reworkNumber: current.reworkCount ?? 0,
+          snapshotImportDiagnostic: null,
           normalizedUsage: normalizeTokenUsage(current.usage ?? null),
           durationMs: telemSnapshot.turnMs,
         });
-        current.attemptTelemetryLedger = ledger.slice(-8);
+        current.attemptTelemetryLedger = ledger.slice(-20);
       }
       current.executionUnresolved = !error.executionNotStarted;
       current.completionStatus = error.executionNotStarted ? 'not-started' : null;
@@ -2322,16 +2551,29 @@ export class Engine extends EventEmitter {
     else if (task.control === 'cancel') task.state = task.executionUnresolved ? 'cancelled-unconfirmed' : 'cancelled';
     else if (result.status === 'completed') {
       const verifyStartedAtMs = Date.now();
-      try { task.verification = await this._verify(task); task.state = task.checks.length ? 'checked' : 'submitted'; }
-      catch (error) {
+      try {
+        task.verification = await this._verify(task);
+        task.state = task.checks.length ? 'checked' : 'submitted';
+        task.snapshotImportDiagnostic = null;
+      } catch (error) {
         verificationError = error;
         task.verification = error.verification ?? null;
         safeSealedCandidate = error.safeSealedCandidate ?? null;
         task.state = 'failed';
         task.error = redactSecretsInText(error.message);
+        task.snapshotImportDiagnostic = diagnoseSnapshotImportFailure({
+          task,
+          errorMessage: task.error,
+          verification: task.verification,
+        });
       }
       verifyMs = Math.max(0, Date.now() - verifyStartedAtMs);
-    } else task.state = result.status === 'failed' ? 'failed' : 'unknown';
+    } else {
+      task.state = result.status === 'failed' ? 'failed' : 'unknown';
+      task.snapshotImportDiagnostic = task.state === 'failed'
+        ? diagnoseSnapshotImportFailure({ task, errorMessage: task.error, verification: task.verification })
+        : null;
+    }
     const finishedAt = now();
     task.finishedAt = finishedAt;
     task.durationMs = task.startedAt ? Math.max(0, Date.parse(finishedAt) - Date.parse(task.startedAt)) : null;
@@ -2409,7 +2651,7 @@ export class Engine extends EventEmitter {
 
       const abandoned = current.state === 'abandoned';
       // Retain newer control/reconciliation metadata; only this bounded attempt generation may merge results.
-      for (const key of ['resultFile', 'resultSha256', 'summary', 'usage', 'normalizedUsage', 'phaseTimings', 'eventLogStats', 'watchdogAlerts', 'completionStatus', 'executionUnresolved', 'runtimeError', 'error', 'verification', 'state', 'finishedAt', 'durationMs']) {
+      for (const key of ['resultFile', 'resultSha256', 'summary', 'usage', 'normalizedUsage', 'phaseTimings', 'eventLogStats', 'watchdogAlerts', 'completionStatus', 'executionUnresolved', 'runtimeError', 'error', 'verification', 'snapshotImportDiagnostic', 'state', 'finishedAt', 'durationMs']) {
         current[key] = task[key];
       }
       const target = current;
@@ -2420,14 +2662,31 @@ export class Engine extends EventEmitter {
         const ledger = Array.isArray(target.attemptTelemetryLedger)
           ? target.attemptTelemetryLedger.filter(e => e?.attemptId !== task.attemptId)
           : [];
+        const failedChecks = (target.verification?.checks ?? [])
+          .filter(check => check && check.passed === false)
+          .map(check => ({
+            ...(check.id ? { id: check.id } : {}),
+            type: check.type,
+            path: check.path,
+            error: redactSecretsInText(check.error ?? 'failed'),
+          }));
         ledger.push({
           attemptId: task.attemptId,
           attemptGeneration: task.attemptGeneration ?? 0,
           outcome: target.state,
-          normalizedUsage: task.normalizedUsage ?? normalizeTokenUsage(task.usage ?? null),
+          startedAt: target.startedAt ?? null,
+          finishedAt: target.finishedAt ?? null,
           durationMs: task.durationMs ?? null,
+          completionStatus: target.completionStatus ?? null,
+          verificationPassed: target.verification ? target.verification.passed === true : null,
+          verificationStatus: target.verification?.status ?? null,
+          failedChecks,
+          error: target.error ?? null,
+          reworkNumber: target.reworkCount ?? 0,
+          snapshotImportDiagnostic: target.snapshotImportDiagnostic ?? null,
+          normalizedUsage: task.normalizedUsage ?? normalizeTokenUsage(task.usage ?? null),
         });
-        target.attemptTelemetryLedger = ledger.slice(-8);
+        target.attemptTelemetryLedger = ledger.slice(-20);
       }
 
       if (['checked', 'submitted'].includes(target.state) && !target.executionUnresolved && result.status === 'completed' && !abandoned) {
@@ -2523,12 +2782,15 @@ export class Engine extends EventEmitter {
       );
 
       if (!abandoned && (willAutoRetry || failureClass?.category === 'verification_failed')) {
-        const digest = extractMinimalFailureDigest({
+        let digest = extractMinimalFailureDigest({
           verification: target.verification,
           error: verificationError ?? target.error,
           maxBytes: 1500,
         });
-        target.lastRetryDigest = digest || null;
+        if (target.snapshotImportDiagnostic?.message) {
+          digest = [target.snapshotImportDiagnostic.message, digest].filter(Boolean).join('\n');
+        }
+        target.lastRetryDigest = digest ? digest.slice(0, 2000) : null;
       } else if (!abandoned && target.state === 'failed') {
         target.lastRetryDigest = null;
       }
@@ -2935,6 +3197,7 @@ export class Engine extends EventEmitter {
             task.verification = await this._verify(task);
             task.state = task.checks.length ? 'checked' : 'submitted';
             task.error = null;
+            task.snapshotImportDiagnostic = null;
             task.artifactDigest = computeArtifactDigest({
               files: task.verification?.files ?? [],
               candidateTree: task.verification?.git?.candidateTree ?? null,
@@ -2954,6 +3217,11 @@ export class Engine extends EventEmitter {
               checks: [],
               error: safeMsg,
             };
+            task.snapshotImportDiagnostic = diagnoseSnapshotImportFailure({
+              task,
+              errorMessage: safeMsg,
+              verification: task.verification,
+            });
           }
         } else if (task.completionStatus === 'failed') {
           task.state = 'failed';
@@ -3034,6 +3302,14 @@ export class Engine extends EventEmitter {
     if (!failedChecks.length && task.state === 'failed' && task.error) {
       failedChecks.push({ type: 'failure', path: 'verification', error: redactSecretsInText(String(task.error)).slice(0, 500) });
     }
+    const snapDiag = task.snapshotImportDiagnostic ?? diagnoseSnapshotImportFailure({ task, errorMessage: task.error, verification: task.verification });
+    if (snapDiag) {
+      failedChecks.unshift({
+        type: 'snapshot_import_path',
+        path: snapDiag.offendingFile ?? snapDiag.repoPath ?? 'verification',
+        error: snapDiag.message,
+      });
+    }
     const history = Array.isArray(task.reworkHistory) ? [...task.reworkHistory] : [];
     history.push({ at: now(), actor, priorAttemptId: task.attemptId ?? null, priorState: task.state, priorRevision: task.revision, feedback });
     if (history.length > 10) history.splice(0, history.length - 10);
@@ -3050,7 +3326,7 @@ export class Engine extends EventEmitter {
     task.control = task.teamId && this._team(task.teamId).control === 'pause' ? 'pause' : 'run';
     task.state = task.control === 'pause' ? 'paused' : 'queued';
     if (task.control === 'pause' && task.teamId) task.teamPauseOrigin = { teamId: task.teamId, priorControl: 'run' };
-    task.error = null; task.runtimeError = null; task.verification = null; task.summary = null; task.resultFile = null; task.resultSha256 = null; task.completionStatus = null; task.usage = null; task.startedAt = null; task.finishedAt = null; task.durationMs = null; task.recovery = null; task.recoveryTerminal = null; task.durationTimedOut = false; delete task.pausedRetrySchedule; delete task.lastSafeCheckpoint; delete task.artifacts; delete task.acceptance; delete task.conflictDependencyVersions; delete task.autoAcceptBlockedReason;
+    task.error = null; task.runtimeError = null; task.verification = null; task.snapshotImportDiagnostic = null; task.summary = null; task.resultFile = null; task.resultSha256 = null; task.completionStatus = null; task.usage = null; task.startedAt = null; task.finishedAt = null; task.durationMs = null; task.recovery = null; task.recoveryTerminal = null; task.durationTimedOut = false; delete task.pausedRetrySchedule; delete task.lastSafeCheckpoint; delete task.artifacts; delete task.acceptance; delete task.conflictDependencyVersions; delete task.autoAcceptBlockedReason;
     this.liveActivity.delete(task.id);
     const saved = this._save(task, 'rework-requested', { reworkCount: task.reworkCount, escalatableFailureCount: task.escalatableFailureCount, actor });
     if (task.control === 'run') this.runDue().catch(() => {});
@@ -3212,18 +3488,188 @@ export class Engine extends EventEmitter {
     }
     return this.get(task.id);
   }
-  getTeamTelemetry(teamId) {
-    this._ready();
-    const team = this._team(teamId);
-    const rawTasks = this.store.teamTasks(teamId).map(t => ({ ...t, executionRole: resolveTaskRole(t, team) }));
+  _collectNonHostEventsForTask(taskId, maxEvents = 2000) {
+    if (!this.store?.db || !taskId) return [];
+    const out = [];
+    let after = 0;
+    while (out.length < maxEvents) {
+      const page = this.store.events(taskId, after, 500);
+      if (!page.length) break;
+      after = page.at(-1).seq;
+      for (const ev of page) {
+        if (ev?.type === 'host-event') continue;
+        out.push(ev);
+        if (out.length >= maxEvents) break;
+      }
+      if (page.length < 500) break;
+    }
+    return out;
+  }
+  _collectTeamNonHostEvents(rawTasks) {
+    const map = new Map();
+    for (const t of rawTasks ?? []) {
+      map.set(t.id, this._collectNonHostEventsForTask(t.id));
+    }
+    return map;
+  }
+  _buildTaskAttemptHistory(task, nonHostEvents = []) {
+    const ledger = Array.isArray(task?.attemptTelemetryLedger) ? task.attemptTelemetryLedger : [];
+    const reworkHist = Array.isArray(task?.reworkHistory) ? task.reworkHistory : [];
+    const reworkEvents = nonHostEvents.filter(e => e?.type === 'rework-requested');
+    const byAttempt = new Map();
+    for (const ev of nonHostEvents) {
+      if (!ev?.attemptId) continue;
+      if (!byAttempt.has(ev.attemptId)) byAttempt.set(ev.attemptId, []);
+      byAttempt.get(ev.attemptId).push(ev);
+    }
+
+    const resolveReworkAfter = (attemptId, finishedAt) => {
+      const rh = reworkHist.find(r => attemptId && r?.priorAttemptId === attemptId);
+      let reqAt = rh?.at ?? null;
+      const feedback = rh?.feedback ?? null;
+      if (!reqAt && finishedAt) {
+        const finMs = Date.parse(finishedAt);
+        if (Number.isFinite(finMs)) {
+          const ev = reworkEvents.find(e => {
+            const ms = Date.parse(e?.at ?? '');
+            return Number.isFinite(ms) && ms >= finMs;
+          });
+          if (ev) reqAt = ev.at;
+        }
+      }
+      const finMs = finishedAt ? Date.parse(finishedAt) : NaN;
+      const reqMs = reqAt ? Date.parse(reqAt) : NaN;
+      const decisionWaitMs = Number.isFinite(finMs) && Number.isFinite(reqMs) && reqMs >= finMs
+        ? Math.round(reqMs - finMs)
+        : null;
+      return { reworkFeedback: feedback, decisionWaitMs };
+    };
+
+    const records = [];
+    if (ledger.length > 0) {
+      const seen = new Set();
+      for (const rec of ledger) {
+        const aid = rec?.attemptId ?? null;
+        if (aid && seen.has(aid)) continue;
+        if (aid) seen.add(aid);
+        const evs = aid ? (byAttempt.get(aid) ?? []) : [];
+        const startEv = evs.find(e => e.type === 'host-started') ?? evs.find(e => e.type === 'dispatch-intent');
+        const resEv = [...evs].reverse().find(e => ['execution-result', 'same-error-breaker-tripped', 'execution-not-started', 'execution-unknown'].includes(e.type));
+        const startedAt = rec.startedAt ?? startEv?.at ?? (aid === task.attemptId ? task.startedAt ?? null : null);
+        const finishedAt = rec.finishedAt ?? resEv?.at ?? (aid === task.attemptId ? task.finishedAt ?? null : null);
+        const error = rec.error ?? resEv?.error ?? (aid === task.attemptId ? task.error ?? null : null);
+        const failedChecks = Array.isArray(rec.failedChecks)
+          ? rec.failedChecks
+          : (aid === task.attemptId
+              ? (task.verification?.checks ?? []).filter(c => c && c.passed === false).map(c => ({ ...(c.id ? { id: c.id } : {}), type: c.type, path: c.path, error: c.error ?? 'failed' }))
+              : []);
+        const reworkInfo = resolveReworkAfter(aid, finishedAt);
+        records.push({
+          attemptIndex: records.length + 1,
+          attemptId: aid,
+          attemptGeneration: rec.attemptGeneration ?? null,
+          outcome: rec.outcome ?? resEv?.state ?? null,
+          startedAt,
+          finishedAt,
+          durationMs: rec.durationMs ?? (startedAt && finishedAt ? Math.max(0, Date.parse(finishedAt) - Date.parse(startedAt)) : null),
+          completionStatus: rec.completionStatus ?? resEv?.status ?? (aid === task.attemptId ? task.completionStatus ?? null : null),
+          error,
+          failedChecks,
+          normalizedUsage: rec.normalizedUsage ?? null,
+          reworkNumber: rec.reworkNumber ?? records.length,
+          snapshotImportDiagnostic: rec.snapshotImportDiagnostic ?? (aid === task.attemptId ? task.snapshotImportDiagnostic ?? null : null),
+          ...reworkInfo,
+        });
+      }
+      if (task?.attemptId && !seen.has(task.attemptId) && (task.startedAt || task.state === 'running' || task.state === 'dispatching')) {
+        const reworkInfo = resolveReworkAfter(task.attemptId, task.finishedAt ?? null);
+        records.push({
+          attemptIndex: records.length + 1,
+          attemptId: task.attemptId,
+          attemptGeneration: task.attemptGeneration ?? null,
+          outcome: task.state ?? null,
+          startedAt: task.startedAt ?? null,
+          finishedAt: task.finishedAt ?? null,
+          durationMs: task.durationMs ?? null,
+          completionStatus: task.completionStatus ?? null,
+          error: task.error ?? null,
+          failedChecks: (task.verification?.checks ?? []).filter(c => c && c.passed === false).map(c => ({ ...(c.id ? { id: c.id } : {}), type: c.type, path: c.path, error: c.error ?? 'failed' })),
+          normalizedUsage: task.normalizedUsage ?? normalizeTokenUsage(task.usage ?? null),
+          reworkNumber: task.reworkCount ?? records.length,
+          snapshotImportDiagnostic: task.snapshotImportDiagnostic ?? null,
+          ...reworkInfo,
+        });
+      }
+      return records;
+    }
+
+    if (byAttempt.size > 0) {
+      for (const [aid, evs] of byAttempt.entries()) {
+        const startEv = evs.find(e => e.type === 'host-started') ?? evs.find(e => e.type === 'dispatch-intent');
+        const resEv = [...evs].reverse().find(e => ['execution-result', 'same-error-breaker-tripped', 'execution-not-started', 'execution-unknown'].includes(e.type));
+        const startedAt = startEv?.at ?? (aid === task.attemptId ? task.startedAt ?? null : null);
+        const finishedAt = resEv?.at ?? (aid === task.attemptId ? task.finishedAt ?? null : null);
+        const reworkInfo = resolveReworkAfter(aid, finishedAt);
+        records.push({
+          attemptIndex: records.length + 1,
+          attemptId: aid,
+          attemptGeneration: startEv?.attemptGeneration ?? null,
+          outcome: resEv?.state ?? (aid === task.attemptId ? task.state : null),
+          startedAt,
+          finishedAt,
+          durationMs: startedAt && finishedAt ? Math.max(0, Date.parse(finishedAt) - Date.parse(startedAt)) : (aid === task.attemptId ? task.durationMs ?? null : null),
+          completionStatus: resEv?.status ?? (aid === task.attemptId ? task.completionStatus ?? null : null),
+          error: resEv?.error ?? (aid === task.attemptId ? task.error ?? null : null),
+          failedChecks: aid === task.attemptId
+            ? (task.verification?.checks ?? []).filter(c => c && c.passed === false).map(c => ({ ...(c.id ? { id: c.id } : {}), type: c.type, path: c.path, error: c.error ?? 'failed' }))
+            : [],
+          normalizedUsage: aid === task.attemptId ? (task.normalizedUsage ?? normalizeTokenUsage(task.usage ?? null)) : null,
+          reworkNumber: records.length,
+          snapshotImportDiagnostic: aid === task.attemptId ? task.snapshotImportDiagnostic ?? null : null,
+          ...reworkInfo,
+        });
+      }
+      return records;
+    }
+
+    if (task?.attemptId || task?.startedAt || task?.usage) {
+      const reworkInfo = resolveReworkAfter(task.attemptId ?? null, task.finishedAt ?? null);
+      records.push({
+        attemptIndex: 1,
+        attemptId: task.attemptId ?? null,
+        attemptGeneration: task.attemptGeneration ?? null,
+        outcome: task.state ?? null,
+        startedAt: task.startedAt ?? null,
+        finishedAt: task.finishedAt ?? null,
+        durationMs: task.durationMs ?? null,
+        completionStatus: task.completionStatus ?? null,
+        error: task.error ?? null,
+        failedChecks: (task.verification?.checks ?? []).filter(c => c && c.passed === false).map(c => ({ ...(c.id ? { id: c.id } : {}), type: c.type, path: c.path, error: c.error ?? 'failed' })),
+        normalizedUsage: task.normalizedUsage ?? normalizeTokenUsage(task.usage ?? null),
+        reworkNumber: task.reworkCount ?? 0,
+        snapshotImportDiagnostic: task.snapshotImportDiagnostic ?? null,
+        ...reworkInfo,
+      });
+    }
+    return records;
+  }
+  _buildTeamTelemetry(team, rawTasks, nonHostEventsById = null) {
+    const tasksWithRoles = rawTasks.map(t => ({ ...t, executionRole: resolveTaskRole(t, team) }));
+    const eventsById = nonHostEventsById ?? this._collectTeamNonHostEvents(rawTasks);
     return {
-      teamId,
+      teamId: team.id,
       coreVersion: CORE_VERSION,
       prefixCacheMode: team.prefixCacheMode ?? 'legacy',
       autoRepoMap: Boolean(team.autoRepoMap),
       repoMap: team.repoMap ? { sha256: team.repoMap.sha256, bytes: team.repoMap.bytes, fileCount: team.repoMap.fileCount, entrypointCount: team.repoMap.entrypointCount, truncated: team.repoMap.truncated } : null,
-      ...summarizeTeamTelemetry({ team, tasks: rawTasks }),
+      ...summarizeTeamTelemetry({ team, tasks: tasksWithRoles, taskEventsById: eventsById }),
     };
+  }
+  getTeamTelemetry(teamId) {
+    this._ready();
+    const team = this._team(teamId);
+    const rawTasks = this.store.teamTasks(teamId);
+    return this._buildTeamTelemetry(team, rawTasks);
   }
   getTeamRepoMap(teamId, { refresh = false, maxBytes = 4096 } = {}) {
     this._ready();
@@ -3231,7 +3677,10 @@ export class Engine extends EventEmitter {
     if ((team.workspaceMode ?? 'isolated') !== 'git-worktree' || !team.repoPath) {
       return { teamId, available: false, reason: 'git_worktree_required', repoMap: null };
     }
-    if (!team.repoMap || refresh) {
+    const needsRebuild = !team.repoMap
+      || refresh
+      || (team.baseCommit && (team.repoMap.baseCommit !== team.baseCommit || team.repoMap.stats?.sourceMode !== 'git-tree'));
+    if (needsRebuild) {
       const checkedRepo = validateGitRepoSync(team.repoPath, this.dataDir);
       const repoMap = buildRepoMap({ repoPath: checkedRepo.repoPath, baseCommit: team.baseCommit ?? null, maxBytes });
       team.repoMap = repoMap;

@@ -1,14 +1,14 @@
 ---
 name: superagent-workflow
 metadata:
-  version: 1.28.1-dsh.1
+  version: 1.28.2-dsh.1
   host: DeepSeek Harness
-description: 负责复杂任务的目标拆解、原话必达门禁冻结（R2）、不可变交付候选与增量修订编排（R3-R6）、只读 GitHub PR 对账（R7-R8）及最终集成验收；多成员编排运行在 SuperAgent 统一共享持久内核（Engine 0.23.1-dsh.1 / Shared Core 0.22.1）与内置审阅工作台。单一简单任务直接处理。
+description: 负责复杂任务的目标拆解、建队即冻结 goalCriteria 与原话必达门禁（R2）、git-worktree 双路径依赖交接与误引自愈、不可变交付候选与增量修订编排（R3-R6）、只读 GitHub PR 对账（R7-R8）及最终集成验收；多成员编排运行在 SuperAgent 统一共享持久内核（Engine 0.23.2-dsh.1 / Shared Core 0.22.2）与内置审阅工作台。单一简单任务直接处理。
 ---
 
-# SuperAgent 协作与交付（DeepSeek Harness 适配版 · 1.28.1-dsh.1）
+# SuperAgent 协作与交付（DeepSeek Harness 适配版 · 1.28.2-dsh.1）
 
-让用户以最少注意力获得经过真实行为核验的交付。**产品定位（单入口收敛）**：对外统一为 **SuperAgent**，`superagent-workflow` 负责执行协议与目标验收方法论，`Super Teams` 作为内置审阅与人工干预工作台，共用同一锁定版本的共享候选内核 `engine-core 0.22.1`（Engine `0.23.1-dsh.1`）与单一调度所有者，不存在第二套手工镜像板。能力、权限与模型范围以当前 DeepSeek Harness 会话为准。
+让用户以最少注意力获得经过真实行为核验的交付。**产品定位（单入口收敛）**：对外统一为 **SuperAgent**，`superagent-workflow` 负责执行协议与目标验收方法论，`Super Teams` 作为内置审阅与人工干预工作台，共用同一锁定版本的共享候选内核 `engine-core 0.22.2`（Engine `0.23.2-dsh.1`）与单一调度所有者，不存在第二套手工镜像板。能力、权限与模型范围以当前 DeepSeek Harness 会话为准。
 
 ## 1. 先定边界与最小行为验证
 

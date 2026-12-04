@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.23.2-dsh.1 (SuperAgent `1.28.2-dsh.1` / Super Teams `0.20.2-dsh.1` / Shared Core `0.22.2` / Installer Skill `1.7.2`)
+
+Delivers `git-worktree` dual-path dependency handoff with automatic snapshot-import rework diagnostics, closes all remaining pre-publish cancellation & itemized criteria-matching security/completeness gaps, and introduces early `goalCriteria` freezing plus full telemetry/budget-separation workbench UX:
+
+- **Batch 1A — Dual-Path Dependency Handoff & Snapshot Import Self-Healing (`engine.mjs`, `git-worktree.mjs`)**:
+  - In `git-worktree` mode, verifies upstream artifacts against `attemptStartCommit` via `listCommitFiles`, emitting both production-importable `repoPath` / `importHint` (relativized cleanly for nested directories and disambiguated across multi-parent collisions) and verification-only `snapshotPath`, while keeping `isolated` mode snapshot-only.
+  - Detects mistaken `dependencies/<id>/artifacts/...` imports via `diagnoseSnapshotImportFailure` across completion, host dispatch failures, `control('resume')`, and `rework`, injecting structured `snapshotImportDiagnostic` guidance into `reworkPriorFailures` and the task detail card.
+- **Batch 1B — Pre-Publish `TEAM_CANCELLED` Guards, Itemized Criteria & P2 Audit Fixes (`delivery-service.mjs`, `remote-delivery.mjs`, `goal-criteria.mjs`, `budget-guard.mjs`, `engine.mjs`, `dsh-adapter.mjs`, `verification.mjs`)**:
+  - Rejects `mergeTeam`, `createCandidate`, `approveCandidate`, `publishCandidateLocal` (preserving idempotent replay for already-published receipts), `pushCandidateRemote`, and `createPullRequestIdempotent` with `TEAM_CANCELLED` (`409`) when a team is cancelled, and releases the cancel lock cleanly right after `_saveTeam`.
+  - Tightens `goal-criteria.mjs` & `delivery-service.mjs`: prevents arbitrary named `integrationCheck.id` values from satisfying generic integration criteria; requires intersection matching on `{taskId, checkId, checkSpec}` and preserves verified `checks[].id`; enforces unit/numeric boundaries (`30s` != `130s`, `30 秒` == `30s`); decomposes composite criteria (e.g., CSV vs PDF) so missing items surface individually; scopes human signoffs to exact `(candidateId, criteriaRevision)`; prevents `parseCriteriaLines` substring auto-binding; handles nested `usage.total` in `budget-guard.mjs`; and orders write tool events before token-usage events inside `dsh-adapter.mjs`.
+- **Batch 2 — Early Criteria Freeze & Telemetry/Budget Separation UX (`engine.mjs`, `overview.mjs`, `definitions.mjs`, `runtime.mjs`, `dsh-http.mjs`, `telemetry.mjs`, `delivery-panel-shared.js`, `public/app.js`)**:
+  - Supports optional `goalCriteria` (including `taskKey` binding) directly inside `createTeam` / `prepare` and `/api/teams/plan`, rendering prep-phase live criterion-to-task/check mapping and the 4-stage `buildDeliveryTimeline` without extra round-trips.
+  - Separates configured budget limits (`预算：未设置`) from observed consumption via `telemetry`, `getTeam`, `get`, `buildTaskAttemptHistory`, `formatGovernanceSummary`, and `summarizeTaskAttempts` (showing task count, attempt count, total tokens, wall-to-acceptance time, critical-path estimate, decision wait time, and per-attempt failure/duration details).
+
 ## v0.23.1-dsh.1 (SuperAgent `1.28.1-dsh.1` / Super Teams `0.20.1-dsh.1` / Shared Core `0.22.1` / Installer Skill `1.7.1`)
 
 Fixes all 16 verified audit defects across Shared Core, DSH runtime, host adapter, HTTP/client workbench sync, recovery scheduling, telemetry accuracy, and backup restoration while maintaining the strict 8-tool surface (`primaryToolSchemas`) and cross-host byte parity:

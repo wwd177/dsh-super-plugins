@@ -707,14 +707,22 @@ export async function verifyArtifacts({ task, sourceStore, evidenceDir, dataDir 
         if (record && (await hashArtifact(secureFile(evalCwd, check.path))).sha256 !== record.sha256) throw new Error('Artifact changed during verification');
       } catch (error) {
         const redactedErr = redactSecretsInText(error.message);
-        checks.push({ type: check.type, path: check.path ?? '.', passed: false, error: redactedErr, ...((error.evidence ?? evidence) ? { evidence: error.evidence ?? evidence } : {}) });
+        checks.push({ ...(check.id ? { id: String(check.id).trim() } : {}), type: check.type, path: check.path ?? '.', passed: false, error: redactedErr, ...((error.evidence ?? evidence) ? { evidence: error.evidence ?? evidence } : {}) });
         throw error;
       }
       if (record) {
         checkedRecords.push(record);
         files.push(record);
       }
-      checks.push({ type: check.type, path: check.path ?? '.', passed: true, ...(evidence ? { evidence } : {}) });
+      checks.push({
+        ...(check.id ? { id: String(check.id).trim() } : {}),
+        type: check.type,
+        path: check.path ?? '.',
+        passed: true,
+        ...(check.type === 'command_test' ? { command: check.command?.trim?.().toLowerCase?.() ?? check.command, args: check.args ?? [] } : {}),
+        ...(check.type === 'node_test' && check.sourceId ? { sourceId: check.sourceId, scriptSha256: check.sha256 } : {}),
+        ...(evidence ? { evidence } : {}),
+      });
     }
 
     if (checkedRecords.length && !isDeepStrictEqual(await artifactFiles(task, checkedRecords, evalCwd), checkedRecords)) {

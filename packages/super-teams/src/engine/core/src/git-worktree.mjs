@@ -402,6 +402,17 @@ export async function treeContainsTopLevelPath({ cwd, commit, name }) {
   return res.code === 0 && res.stdout.toString('utf8').trim().length > 0;
 }
 
+export async function listCommitFiles({ cwd, commit }) {
+  if (!OID_RE.test(commit ?? '')) throw new Error('Invalid commit OID for listCommitFiles');
+  const res = await gitOk(['ls-tree', '-r', '-z', '--name-only', commit], { cwd, timeoutMs: 30000 });
+  const parts = res.stdout.toString('utf8').split('\0').filter(Boolean);
+  const files = new Set();
+  for (const rel of parts) {
+    files.add(rel.replaceAll('\\', '/'));
+  }
+  return files;
+}
+
 function parseRawDiffZ(buffer) {
   const changes = [];
   let offset = 0;

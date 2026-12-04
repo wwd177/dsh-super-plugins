@@ -16,6 +16,25 @@ function extractTextBlocks(blocks) {
   return parts.join('\n\n');
 }
 
+function extractUsageFromEvent(ev) {
+  const data = ev?.data ?? ev;
+  const msg = data?.message ?? (data?.role === 'assistant' ? data : null);
+  const u = data?.usage ?? msg?.usage ?? data?.metrics?.usage;
+  if (!u || typeof u !== 'object') return null;
+  const inp = Number(u.inputTokens ?? u.input_tokens ?? u.prompt_tokens);
+  const out = Number(u.outputTokens ?? u.output_tokens ?? u.completion_tokens);
+  const rawCached = u.cachedInputTokens ?? u.cached_input_tokens ?? u.cacheReadInputTokens ?? u.cache_read_input_tokens;
+  const hasRawCached = rawCached !== undefined && rawCached !== null && rawCached !== '';
+  const cached = hasRawCached ? Number(rawCached) : NaN;
+  if (!Number.isFinite(inp) || inp < 0 || !Number.isFinite(out) || out < 0) return null;
+  return {
+    inputTokens: inp,
+    outputTokens: out,
+    cachedInputTokens: (hasRawCached && Number.isFinite(cached) && cached >= 0) ? cached : null,
+    totalTokens: inp + out,
+  };
+}
+
 function extractSessionUsageAndText(events = []) {
   let inputTokens = 0;
   let outputTokens = 0;
@@ -30,22 +49,15 @@ function extractSessionUsageAndText(events = []) {
       const txt = extractTextBlocks(msg.content);
       if (txt) lastAssistantText = txt;
     }
-    const u = data?.usage ?? msg?.usage ?? data?.metrics?.usage;
-    if (u && typeof u === 'object') {
-      const inp = Number(u.inputTokens ?? u.input_tokens ?? u.prompt_tokens);
-      const out = Number(u.outputTokens ?? u.output_tokens ?? u.completion_tokens);
-      const rawCached = u.cachedInputTokens ?? u.cached_input_tokens ?? u.cacheReadInputTokens ?? u.cache_read_input_tokens;
-      const hasRawCached = rawCached !== undefined && rawCached !== null && rawCached !== '';
-      const cached = hasRawCached ? Number(rawCached) : NaN;
-      if (Number.isFinite(inp) && inp >= 0 && Number.isFinite(out) && out >= 0) {
-        inputTokens += inp;
-        outputTokens += out;
-        if (hasRawCached && Number.isFinite(cached) && cached >= 0) {
-          cachedInputTokens += cached;
-          hasCachedUsage = true;
-        }
-        hasUsage = true;
+    const evUsage = extractUsageFromEvent(ev);
+    if (evUsage) {
+      inputTokens += evUsage.inputTokens;
+      outputTokens += evUsage.outputTokens;
+      if (evUsage.cachedInputTokens !== null) {
+        cachedInputTokens += evUsage.cachedInputTokens;
+        hasCachedUsage = true;
       }
+      hasUsage = true;
     }
   }
   const usage = hasUsage
@@ -793,15 +805,62 @@ export class DshAdapter {
     }
 
     let seenEventCount = 0;
+    let accInputTokens = 0;
+    let accOutputTokens = 0;
+    let accCachedTokens = 0;
+    let hasCachedUsage = false;
     let lastReportedTotalTokens = -1;
-    const emitUsageIfAdvanced = events => {
-      const { usage: liveUsage } = extractSessionUsageAndText(events);
-      if (liveUsage && Number.isFinite(liveUsage.totalTokens) && liveUsage.totalTokens > lastReportedTotalTokens) {
-        lastReportedTotalTokens = liveUsage.totalTokens;
-        onEvent({
-          method: 'thread/tokenUsage/updated',
-          params: { threadId, turnId, tokenUsage: { total: liveUsage } },
-        });
+    const isWriteToolEvent = mapped => Boolean(
+      mapped?.method === 'item/completed'
+      && (mapped.params?.item?.type === 'fileChange'
+        || mapped.params?.item?.type === 'patch'
+        || (mapped.params?.item?.type === 'toolCall'
+          && /write|edit|patch|create|save|str_replace|apply_patch|multi_edit|replace_file/i.test(String(mapped.params?.item?.tool ?? mapped.params?.item?.name ?? ''))))
+    );
+    const processDeltaEvents = delta => {
+      for (const ev of delta) {
+        const mapped = summarizeDshSessionEvent(ev);
+        const evUsage = extractUsageFromEvent(ev);
+        let usageAdvanced = false;
+        if (evUsage) {
+          accInputTokens += evUsage.inputTokens;
+          accOutputTokens += evUsage.outputTokens;
+          if (evUsage.cachedInputTokens !== null) {
+            accCachedTokens += evUsage.cachedInputTokens;
+            hasCachedUsage = true;
+          }
+          const nextTotal = accInputTokens + accOutputTokens;
+          if (nextTotal > lastReportedTotalTokens) {
+            lastReportedTotalTokens = nextTotal;
+            usageAdvanced = true;
+          }
+        }
+        const emitUsageEvent = () => {
+          if (!usageAdvanced) return;
+          onEvent({
+            method: 'thread/tokenUsage/updated',
+            params: {
+              threadId,
+              turnId,
+              tokenUsage: {
+                total: {
+                  source: 'deepseek-harness-session',
+                  inputTokens: accInputTokens,
+                  outputTokens: accOutputTokens,
+                  cachedInputTokens: hasCachedUsage ? accCachedTokens : null,
+                  totalTokens: accInputTokens + accOutputTokens,
+                },
+              },
+            },
+          });
+        };
+        if (isWriteToolEvent(mapped)) {
+          if (mapped) onEvent(mapped);
+          emitUsageEvent();
+        } else {
+          emitUsageEvent();
+          if (mapped) onEvent(mapped);
+        }
       }
     };
     const pollEvents = () => {
@@ -812,11 +871,7 @@ export class DshAdapter {
         if (events.length <= seenEventCount) return;
         const delta = events.slice(seenEventCount);
         seenEventCount = events.length;
-        for (const ev of delta) {
-          const mapped = summarizeDshSessionEvent(ev);
-          if (mapped) onEvent(mapped);
-        }
-        emitUsageIfAdvanced(events);
+        processDeltaEvents(delta);
       } catch { /* ignore observer errors */ }
     };
     const observerTimer = setInterval(pollEvents, 400);
@@ -854,6 +909,11 @@ export class DshAdapter {
         const text = directText || lastAssistantText || '';
         const stopReason = settled?.stopReason ?? 'error';
         try {
+          if (sessionEvents.length > seenEventCount) {
+            const tail = sessionEvents.slice(seenEventCount);
+            seenEventCount = sessionEvents.length;
+            processDeltaEvents(tail);
+          }
           if (usage && Number.isFinite(usage.totalTokens) && usage.totalTokens > lastReportedTotalTokens) {
             lastReportedTotalTokens = usage.totalTokens;
             onEvent({

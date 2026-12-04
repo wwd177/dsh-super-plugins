@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { canonicalJson } from './goal-criteria.mjs';
 import { redactSecretsInText } from './process-isolation.mjs';
@@ -350,4 +352,144 @@ export function assertFencingMatch({ actual = {}, expected = {}, context = 'oper
     );
   }
   return true;
+}
+
+function normalizePosixRel(p) {
+  return String(p ?? '').trim().replaceAll('\\', '/').replace(/^(?:\.\/)+/, '').replace(/\/+$/, '');
+}
+
+function readSmallTextSafe(filePath, maxBytes = 16384) {
+  if (typeof filePath !== 'string' || !filePath) return '';
+  try {
+    const st = fs.lstatSync(filePath);
+    if (st.isSymbolicLink() || !st.isFile()) return '';
+    const fd = fs.openSync(filePath, fs.constants.O_RDONLY);
+    try {
+      const len = Math.min(st.size, maxBytes);
+      const buf = Buffer.alloc(len);
+      const read = fs.readSync(fd, buf, 0, len, 0);
+      return buf.subarray(0, read).toString('utf8');
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return '';
+  }
+}
+
+function extractOffendingRepoFile(combinedText, writeScopes = []) {
+  const candidates = [];
+  const normText = String(combinedText ?? '').replaceAll('\\', '/');
+  // Look for files inside temp export dir (verify-export-<uuid>/<relPath>) or Require stack lines
+  const exportRe = /verify-export-[0-9a-f-]+\/([^\s:'"()\[\]\r\n]+?\.(?:cjs|mjs|js|ts|jsx|tsx))(?::\d+(?::\d+)?)?/gi;
+  for (const m of normText.matchAll(exportRe)) {
+    const rel = normalizePosixRel(m[1]);
+    if (rel && !rel.startsWith('node_modules/') && !rel.startsWith('dependencies/')) {
+      candidates.push(rel);
+    }
+  }
+  if (candidates.length === 0) {
+    const reqStackRe = /(?:^|\n)\s*-\s+(?:[A-Za-z]:)?(?:\/[^\s\r\n]+?\/)?([^\s:'"()\[\]\r\n]+?\.(?:cjs|mjs|js|ts|jsx|tsx))\b/g;
+    for (const m of normText.matchAll(reqStackRe)) {
+      const rel = normalizePosixRel(m[1]);
+      if (rel && !rel.startsWith('node_modules/') && !rel.startsWith('dependencies/')) {
+        candidates.push(rel);
+      }
+    }
+  }
+  if (candidates.length > 0) return candidates[0];
+  if (Array.isArray(writeScopes) && writeScopes.length === 1) {
+    const sc = normalizePosixRel(writeScopes[0]);
+    if (sc && sc !== '*' && !sc.includes('*') && /\.[A-Za-z0-9]+$/.test(sc)) {
+      return sc;
+    }
+  }
+  return null;
+}
+
+/**
+ * 诊断 git-worktree 干净导出验收时是否因误导入临时快照目录 `dependencies/<id>/artifacts/...` 导致模块缺失。
+ * 仅在缺失路径确定属于本次引擎物化的快照文件且存在对应工作树交付路径时返回结构化定位，避免误导普通缺包错误。
+ */
+export function diagnoseSnapshotImportFailure({ task = null, errorMessage = '', verification = null } = {}) {
+  if (!task || task.workspaceMode !== 'git-worktree') return null;
+
+  const chunks = [String(errorMessage ?? ''), String(verification?.error ?? '')];
+  for (const chk of Array.isArray(verification?.checks) ? verification.checks : []) {
+    if (!chk || chk.passed !== false) continue;
+    if (chk.error) chunks.push(String(chk.error));
+    const out = chk.evidence?.output;
+    if (out && typeof out === 'object') {
+      for (const stream of ['stderr', 'stdout']) {
+        const rec = out[stream];
+        if (!rec) continue;
+        if (rec.preview) chunks.push(String(rec.preview));
+        if (rec.file) {
+          const full = readSmallTextSafe(rec.file);
+          if (full) chunks.push(full);
+        }
+      }
+    }
+  }
+  const combined = chunks.filter(Boolean).join('\n');
+  if (!/(?:MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|Cannot find module|Cannot find package)/i.test(combined)) {
+    return null;
+  }
+
+  const allowedDeps = new Set([
+    ...(Array.isArray(task.dependsOn) ? task.dependsOn : []),
+    ...(Array.isArray(task.dependencyVersions) ? task.dependencyVersions.map(v => v?.id).filter(Boolean) : []),
+  ]);
+  if (allowedDeps.size === 0) return null;
+
+  const snapRe = /(?:(?:\.\.[\\/])+|\.[\\/]|[A-Za-z]:[\\/][^\s'"`\r\n]*?[\\/]|\/[^\s'"`\r\n]*?[\\/])?dependencies[\\/]([A-Za-z0-9-]+)[\\/]artifacts[\\/]([^\s'"`()\[\]\r\n]+)/g;
+  const repoMappings = Array.isArray(task.dependencyManifest?.repoMappings) ? task.dependencyManifest.repoMappings : null;
+  const manifestFiles = Array.isArray(task.dependencyManifest?.files) ? task.dependencyManifest.files : [];
+
+  for (const m of combined.matchAll(snapRe)) {
+    const depId = m[1];
+    if (!allowedDeps.has(depId)) continue;
+    const rawMatched = m[0];
+    const relRaw = String(m[2] ?? '').replace(/[.,;:]+$/, '');
+    const normRel = normalizePosixRel(relRaw);
+    if (!normRel) continue;
+    const canonicalSnapPath = `dependencies/${depId}/artifacts/${normRel}`;
+
+    let resolvedRepoPath = null;
+    if (repoMappings) {
+      const mapping = repoMappings.find(
+        x => x && x.dependencyTaskId === depId && normalizePosixRel(x.snapshotPath) === canonicalSnapPath,
+      );
+      if (!mapping || typeof mapping.repoPath !== 'string' || !mapping.repoPath.trim()) continue;
+      resolvedRepoPath = normalizePosixRel(mapping.repoPath);
+    } else {
+      const hasFile = manifestFiles.some(f => f && normalizePosixRel(f.path) === canonicalSnapPath);
+      if (!hasFile) continue;
+      resolvedRepoPath = normRel;
+    }
+
+    const offendingFile = extractOffendingRepoFile(combined, task.writeScopes);
+    let suggestedImportPath;
+    if (offendingFile && offendingFile.includes('/')) {
+      let relImport = path.posix.relative(path.posix.dirname(offendingFile), resolvedRepoPath);
+      if (!relImport.startsWith('.')) relImport = `./${relImport}`;
+      suggestedImportPath = relImport;
+    } else {
+      suggestedImportPath = `./${resolvedRepoPath}`;
+    }
+
+    const offendingDesc = offendingFile ? `文件 ${offendingFile}` : '产物代码';
+    const message = `检测到${offendingDesc}错误引用了引擎临时核对快照 "${rawMatched}"（干净导出验收会移除 dependencies/ 目录）。对应上游文件已存在于 Git 仓库路径 "${resolvedRepoPath}"，请改用相对仓库路径 "${suggestedImportPath}" 引入。`;
+
+    return {
+      dependencyTaskId: depId,
+      offendingFile: offendingFile ?? null,
+      importedSnapshotPath: rawMatched,
+      canonicalSnapshotPath: canonicalSnapPath,
+      repoPath: resolvedRepoPath,
+      suggestedImportPath,
+      message,
+    };
+  }
+  return null;
 }

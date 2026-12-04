@@ -349,6 +349,7 @@ export function createDshEngineRouter({
           control: team.control,
           workspaceMode: team.workspaceMode ?? 'isolated',
           ...(team.baseCommit ? { baseCommit: team.baseCommit } : {}),
+          ...(team.goalCriteria ? { goalCriteria: team.goalCriteria } : {}),
           sessionId: team.sessionId ?? null,
           members: team.members.map(({ id, name, role }) => ({ id, name, role })),
           planTasks: team.planTasks,

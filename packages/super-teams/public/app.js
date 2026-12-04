@@ -5,6 +5,8 @@ import {
   reconcileCandidateSelection,
   formatCandidateLabel,
   formatGovernanceSummary,
+  summarizeTaskAttempts,
+  buildDeliveryTimeline,
 } from './delivery-panel-shared.js';
 
 function resolveDefaultApiBase() {
@@ -101,7 +103,7 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
   let attentionPage = null, pendingApprovals = [], lastApprovals = '', auditMode = false;
   let refreshFlight = null, refreshAgain = false, refreshTimer = null, tokenFlight = null, reconnectAttempt = 0, connectionProblem = '';
   let streamAbort = null, streamConnected = false, streamRetryTimer = null, sseDebounce = null;
-  let changePollTimer = null, lastChangeSeq = null, changePollFlight = false;
+  let changePollTimer = null, lastChangeSeq = null, lastInstanceId = null, changePollFlight = false;
   const selectedCandidateByTeam = new Map(), selectedApprovalByTeam = new Map(), knownCandidateCountByTeam = new Map(), prReconcileByTeam = new Map(), v19Drafts = new Map(), repoProbeByTeam = new Map();
   let lastSecurityPosture = null, lastRefusals = null;
   const v19Draft = teamId => { if (!v19Drafts.has(teamId)) v19Drafts.set(teamId, {}); return v19Drafts.get(teamId); };
@@ -115,14 +117,36 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
   function v19BuildGovernanceCard(team) {
     const wrap = node('section', undefined, 'v19-card v19-gov-card');
     wrap.dataset.v19Panel = 'governance'; wrap.dataset.v19Team = team.id;
-    wrap.append(node('h3', '运行预算、环境配方与安全态势（v0.19）'));
+    wrap.append(node('h3', '运行预算、实际遥测与安全态势（v0.23）'));
     const statusEl = node('p', '', 'hint'); statusEl.dataset.v19Status = 'governance'; statusEl.hidden = true;
     const draft = v19Draft(team.id);
     const b = team.budget || {}; const cfg = b.config || {};
-    const { softLimit, pct, summaryParts } = formatGovernanceSummary(b);
+    const gov = formatGovernanceSummary(b, team.telemetry || null);
+    const { softLimit, pct, summaryParts } = gov;
     const budgetRow = node('div', undefined, 'v19-subpanel');
     budgetRow.style.borderTop = 'none'; budgetRow.style.paddingTop = '0'; budgetRow.style.marginTop = '0';
     budgetRow.append(node('p', summaryParts.join(' · '), 'meta'));
+    if (team.telemetry) {
+      const telem = team.telemetry;
+      const timing = telem.actualDeliveryTiming || {};
+      const estMs = telem.phaseTimings?.workerCriticalPathMs ?? null;
+      const telemBox = node('div', undefined, 'v23-telem-strip');
+      telemBox.dataset.v23TelemetrySummary = '1';
+      const actTokStr = gov.actualTokens !== null
+        ? `${gov.actualTokens.toLocaleString()} tokens（输入 ${gov.actualInputTokens?.toLocaleString() ?? '-'} / 缓存 ${gov.actualCachedTokens?.toLocaleString() ?? '-'} / 输出 ${gov.actualOutputTokens?.toLocaleString() ?? '-'}）`
+        : '暂未采集到 Token';
+      telemBox.append(node('span', `实际消费：${actTokStr}`, 'v19-pill'));
+      if (Number.isFinite(timing.actualWallToAcceptanceMs) || Number.isFinite(estMs)) {
+        const wallTxt = Number.isFinite(timing.actualWallToAcceptanceMs) ? `实际到验收 ${Math.round(timing.actualWallToAcceptanceMs / 1000)}s` : '进行中';
+        const estTxt = Number.isFinite(estMs) ? `关键路径估算 ${Math.round(estMs / 1000)}s` : '';
+        const waitTxt = timing.decisionWaitMs > 0 ? ` · 人工/返工等待 ${Math.round(timing.decisionWaitMs / 1000)}s` : '';
+        const cpNote = node('span', `${wallTxt}${estTxt ? ` vs ${estTxt}` : ''}${waitTxt}`, 'v19-pill');
+        cpNote.title = timing.criticalPathNote || '关键路径估算按各任务最终尝试沿依赖图累加，不含返工与人工决策等待时间';
+        telemBox.append(cpNote);
+      }
+      if (!gov.budgetConfigured) telemBox.append(node('span', '预算限制：未设置（无上限）', 'v19-pill warn'));
+      budgetRow.append(telemBox);
+    }
     if (softLimit) {
       const bar = node('div', undefined, 'v19-progress');
       const fill = node('div', undefined, 'v19-progress-fill' + (b.softLimitExceeded ? ' danger' : (pct >= 80 ? ' warn' : '')));
@@ -234,6 +258,16 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
     card.dataset.v19Panel = 'delivery'; card.dataset.v19Team = team.id;
     card.append(node('h3', '冻结候选交付、目标门禁签认与只读 PR 对账（v0.19）'));
     const statusEl = node('p', '', 'hint'); statusEl.dataset.v19Status = 'delivery'; statusEl.hidden = true;
+    const timelineSteps = buildDeliveryTimeline({ team, tasks, candidates: team.candidates || [], prLinks: team.prLinks || [] });
+    const tlWrap = node('div', undefined, 'v23-timeline');
+    tlWrap.dataset.v23DeliveryTimeline = '1';
+    for (const st of timelineSteps) {
+      const row = node('div', undefined, 'v23-tl-step' + (st.done ? ' done' : ''));
+      row.append(node('span', (st.done ? '✓ ' : '○ ') + st.label, 'v23-tl-label'), node('span', st.detail, 'v23-tl-detail'));
+      if (st.proof) row.title = st.proof;
+      tlWrap.append(row);
+    }
+    card.append(tlWrap);
     const draft = v19Draft(team.id);
     const cands = Array.isArray(team.candidates) ? team.candidates : [];
     const reconciled = reconcileCandidateSelection({
@@ -259,7 +293,25 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
     const critLinesLabel = node('label', undefined, 'v19-field'); critLinesLabel.append(node('span', '验收条文（每行一条；以 [signoff] 开头可设为人签必达条文）'));
     const critArea = document.createElement('textarea'); critArea.rows = 3; critArea.dataset.v19CriteriaLines = '1';
     critArea.value = draft.criteriaLines ?? (gc?.criteria?.length ? gc.criteria.map(c => (c.verificationMode === 'human_signoff' ? '[signoff] ' : '') + c.requirementText).join('\n') : v19SplitGoalLines(team.goal));
-    critArea.addEventListener('input', () => { draft.criteriaLines = critArea.value; }); critLinesLabel.append(critArea);
+    const mapPreview = node('div', undefined, 'v19-list v23-criteria-preview');
+    mapPreview.dataset.v23CriteriaMapping = '1';
+    const taskById = new Map((tasks || []).map(t => [t.id, t]));
+    const renderCriteriaPreview = () => {
+      mapPreview.replaceChildren();
+      const list = gc?.criteria?.length && !draft.criteriaLines ? gc.criteria : v19ParseCriteriaLines(critArea.value, tasks);
+      if (!list.length) return;
+      mapPreview.append(node('p', '需求 → 责任任务 → 检查映射预览（交付门禁依据）：', 'hint'));
+      for (const item of list.slice(0, 12)) {
+        const t = item.taskId ? taskById.get(item.taskId) : null;
+        const chk = t?.checks?.find(c => (item.checkId ? c.id === item.checkId : true));
+        const bindingLabel = item.verificationMode === 'human_signoff'
+          ? '人工签认'
+          : (t ? `${t.title} · ${chk ? (chk.id || `${chk.type}:${chk.path}`) : '待绑检查'}` : '未自动匹配（请确认或改人工签认）');
+        mapPreview.append(node('div', `${item.mandatory === false ? '[选做]' : '[必达]'} ${item.requirementText} → ${bindingLabel}`, 'v19-item'));
+      }
+    };
+    renderCriteriaPreview();
+    critArea.addEventListener('input', () => { draft.criteriaLines = critArea.value; renderCriteriaPreview(); }); critLinesLabel.append(critArea);
     const signerLabel = node('label', undefined, 'v19-field'); signerLabel.append(node('span', '维护者 / 签认人署名'));
     const signerInput = document.createElement('input'); signerInput.type = 'text'; signerInput.dataset.v19Signer = '1';
     signerInput.value = draft.signer ?? 'maintainer-alice'; signerInput.addEventListener('input', () => { draft.signer = signerInput.value; }); signerLabel.append(signerInput);
@@ -274,7 +326,7 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
     }, 'criteria-freeze:' + team.id);
     critBtn.dataset.action = 'criteria-freeze';
     const critAct = node('div', undefined, 'actions'); critAct.append(critBtn);
-    critSec.append(critLinesLabel, signerLabel, critAct);
+    critSec.append(critLinesLabel, mapPreview, signerLabel, critAct);
     if (gc?.criteria?.length) {
       const sGrid = node('div', undefined, 'v19-grid');
       const cSelWrap = node('label', undefined, 'v19-field'); cSelWrap.append(node('span', '选择条文签认'));
@@ -1171,10 +1223,10 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
             button('检查目标基线漂移', () => checkBaseDrift(team.id, latestCand.id), 'merge:' + team.id, 'quiet'),
           );
         }
-        queueMicrotask(() => v19MountOverviewPanels(team, tasks));
         mergePanel.append(branchLabel, mergeActions);
         box.append(mergePanel);
       }
+      queueMicrotask(() => v19MountOverviewPanels(team, tasks));
       if (attentionPage?.scope === scopeSequence) box.append(attentionPage.panel);
       box.append(node('p', '导出会列明未完成事项；主项目集成需另行确认。分享前请检查文件中的敏感内容。', 'hint audit-note'));
       if (missing) box.append(node('p', missing + ' 位成员尚未分配任务。开始时先逐一创建任务，全部保存成功后运行。', 'scope-note'));
@@ -1516,11 +1568,41 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
       badges.append(badge(task.state, taskLabel(task)));
       top.append(badges);
       const metaParts = [modelLabel(task)];
-      const dur = formatDuration(task.durationMs); if (dur) metaParts.push('耗时 ' + dur);
-      const tok = formatUsage(task.usage); if (tok) metaParts.push('用量 ' + tok);
+      const attSummary = summarizeTaskAttempts(task);
+      const dur = formatDuration(attSummary.actualWallMs ?? task.durationMs); if (dur) metaParts.push('耗时 ' + dur);
+      const tokText = attSummary.totalTokens !== null ? attSummary.totalTokens.toLocaleString() + ' tok' : formatUsage(task.usage);
+      if (tokText) metaParts.push('总用量 ' + tokText);
+      if (attSummary.totalAttempts > 0) metaParts.push(`执行 ${attSummary.totalAttempts} 次`);
       if (task.reworkCount) metaParts.push('已返工 ' + task.reworkCount + ' 次');
       if (task.maxRetries) metaParts.push('失败重试 ' + (task.retryCount ?? 0) + '/' + task.maxRetries);
       box.append(top, node('p', metaParts.join(' · '), 'meta'));
+      if (attSummary.attempts.length > 0 || task.reworkCount > 0) {
+        const attBox = node('div', undefined, 'v19-subpanel v23-attempts-card');
+        attBox.dataset.v23AttemptSummary = '1';
+        const firstTxt = attSummary.firstOutcome
+          ? (attSummary.firstPass ? `首次通过（${states[attSummary.firstOutcome] || attSummary.firstOutcome}）` : `首次未通过（${states[attSummary.firstOutcome] || attSummary.firstOutcome}）`)
+          : '首次结果未知';
+        const hdrLine = `执行明细 · ${firstTxt} · 模型执行 ${attSummary.totalAttempts} 次${attSummary.reworkCount ? ` · 返工 ${attSummary.reworkCount} 次` : ''}${attSummary.totalTokens !== null ? ` · 合计 ${attSummary.totalTokens.toLocaleString()} tokens（输入 ${attSummary.totalInputTokens?.toLocaleString() ?? '-'} / 缓存 ${attSummary.totalCachedTokens?.toLocaleString() ?? '-'} / 输出 ${attSummary.totalOutputTokens?.toLocaleString() ?? '-'}）` : ''}${attSummary.actualWallMs !== null ? ` · 历时 ${formatDuration(attSummary.actualWallMs) || Math.round(attSummary.actualWallMs / 1000) + 's'}` : ''}`;
+        attBox.append(node('p', hdrLine, 'meta'));
+        const histList = Array.isArray(task.attemptHistory) && task.attemptHistory.length ? task.attemptHistory : attSummary.attempts;
+        if (histList.length) {
+          const listEl = node('div', undefined, 'v19-list');
+          listEl.dataset.v23AttemptList = '1';
+          for (const h of histList) {
+            const nu = h.normalizedUsage || h;
+            const hTok = Number.isFinite(nu?.totalTokens) ? `${nu.totalTokens.toLocaleString()} tok` : '用量未知';
+            const hDur = Number.isFinite(h.durationMs) ? (formatDuration(h.durationMs) || `${Math.round(h.durationMs / 1000)}s`) : '耗时未知';
+            const parts = [`#${h.attemptIndex ?? h.index ?? '?'} ${states[h.outcome] || h.outcome || 'unknown'}`, hDur, hTok];
+            if (Number.isFinite(h.decisionWaitMs) && h.decisionWaitMs > 0) parts.push(`返工决策等待 ${Math.round(h.decisionWaitMs / 1000)}s`);
+            const item = node('div', parts.join(' · '), 'v19-item');
+            if (h.error) item.append(node('p', '失败原因：' + String(h.error).slice(0, 260), 'error'));
+            if (h.reworkFeedback) item.append(node('p', '返工意见：' + String(h.reworkFeedback).slice(0, 220), 'hint'));
+            listEl.append(item);
+          }
+          attBox.append(listEl);
+        }
+        box.append(attBox);
+      }
       if (task.writeScopes?.length) box.append(node('p', '建议写入范围：' + task.writeScopes.join('，'), 'meta'));
       const live = liveActivities.get(task.id) || task.lastActivity?.text;
       if (live && ['running', 'dispatching'].includes(task.state)) { const lp = node('p', live, 'member-live'); lp.id = 'task-live'; box.append(lp); }
@@ -1570,7 +1652,29 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
           verify.dataset.unavailable = String(!['failed', 'checked', 'submitted'].includes(task.state) || task.control !== 'run' || task.executionUnresolved);
           verify.title = '仅重新检查本地文件；需要执行结果已确定且控制为运行。'; actions.append(verify);
           box.append(actions);
-          if (['submitted', 'checked', 'failed'].includes(task.state) && !task.executionUnresolved && currentTeam?.control !== 'cancel') box.append(reworkForm(task));
+          if (['submitted', 'checked', 'failed'].includes(task.state) && !task.executionUnresolved && currentTeam?.control !== 'cancel') {
+            const diag = task.snapshotImportDiagnostic;
+            if (diag?.message) {
+              const diagBox = node('div', undefined, 'scope-warning v23-snapshot-diag');
+              diagBox.dataset.v23SnapshotDiag = '1';
+              diagBox.append(node('strong', '⚠ 检测到依赖快照路径误引用（干净导出验收将移除 dependencies/）'));
+              diagBox.append(node('p', `错误引用：${diag.importedSnapshotPath} → 请改用仓库路径 ${diag.suggestedImportPath || ('./' + diag.repoPath)}`, 'meta'));
+              diagBox.append(node('p', diag.message, 'hint'));
+              const fillBtn = button('填入返工建议', () => {
+                let d = reworkDrafts.get(task.id);
+                if (!d || d.revision !== task.revision) { d = { revision: task.revision, feedback: '' }; reworkDrafts.set(task.id, d); }
+                d.feedback = diag.message;
+                const ta = box.querySelector(`[data-rework-feedback="${CSS.escape(task.id)}"]`);
+                const det = ta?.closest('details');
+                if (det) { det.open = true; disclosureState.set('rework:' + task.id, true); }
+                if (ta) { ta.value = diag.message; ta.focus(); }
+              }, 'diag-fill:' + task.id, 'quiet');
+              fillBtn.dataset.action = 'fill-snapshot-diag-rework';
+              diagBox.append(fillBtn);
+              box.append(diagBox);
+            }
+            box.append(reworkForm(task));
+          }
         }
         const controls = technical('任务控制与运行核对', 'controls:' + id), group = node('div', undefined, 'actions');
         if (task.state !== 'abandoned' && currentTeam?.control !== 'cancel') {
@@ -1761,13 +1865,18 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
         const sinceVal = lastChangeSeq === null ? 0 : lastChangeSeq;
         const qs = new URLSearchParams({ since: String(sinceVal) });
         if (activeSessionId) qs.set('sessionId', activeSessionId);
+        if (lastInstanceId) qs.set('instanceId', lastInstanceId);
         const res = await api('/changes?' + qs.toString());
+        const instanceChanged = Boolean(res.instanceId && lastInstanceId && res.instanceId !== lastInstanceId);
+        const wasReset = Boolean(res.reset || instanceChanged);
+        if (res.instanceId) lastInstanceId = res.instanceId;
         if (typeof res.seq === 'number') {
           const hadBaseline = lastChangeSeq !== null;
           lastChangeSeq = res.seq;
-          if (hadBaseline && Array.isArray(res.items)) {
+          if ((hadBaseline || wasReset) && Array.isArray(res.items)) {
             for (const item of res.items) handleLiveEvent(item.event, item.payload);
           }
+          if (wasReset) refresh(true);
         }
       } catch {}
       finally { changePollFlight = false; }
@@ -1806,8 +1915,14 @@ export async function mountSuperAgentWorkbench(root = document, options = {}) {
           else if (line.startsWith('data:')) {
             try {
               const payload = JSON.parse(line.slice(5).trim());
-              if (eventName === 'ready' && typeof payload.seq === 'number') lastChangeSeq = payload.seq;
-              else handleLiveEvent(eventName, payload);
+              if (eventName === 'ready') {
+                const prevInst = lastInstanceId;
+                if (typeof payload.seq === 'number') lastChangeSeq = payload.seq;
+                if (typeof payload.instanceId === 'string' && payload.instanceId) {
+                  lastInstanceId = payload.instanceId;
+                  if (prevInst && prevInst !== lastInstanceId) refresh(true);
+                }
+              } else handleLiveEvent(eventName, payload);
             } catch {}
           }
         }

@@ -424,6 +424,7 @@ export class DshSuperTeamsRuntime {
           ...(a.checkpointResume !== undefined ? { checkpointResume: a.checkpointResume } : {}),
           ...(a.retryOnVerificationFailure !== undefined ? { retryOnVerificationFailure: a.retryOnVerificationFailure } : {}),
           ...(a.worktreeAcceleration !== undefined ? { worktreeAcceleration: a.worktreeAcceleration } : {}),
+          ...(a.goalCriteria !== undefined ? { goalCriteria: a.goalCriteria } : {}),
           ...(a.action === 'prepare' ? { tasks: a.tasks } : {}),
           ...(caller.rootSessionId ? { sessionId: caller.rootSessionId } : {}),
         });
@@ -438,6 +439,7 @@ export class DshSuperTeamsRuntime {
             control: created.control,
             workspaceMode: created.workspaceMode ?? 'isolated',
             ...(created.baseCommit ? { baseCommit: created.baseCommit } : {}),
+            ...(created.goalCriteria ? { goalCriteria: created.goalCriteria } : {}),
             sessionId: created.sessionId ?? null,
             openedInSidebar: true,
             members: created.members.map(({ id, name, role }) => ({ id, name, role })),
@@ -480,7 +482,7 @@ export class DshSuperTeamsRuntime {
       }
       if (a.action === 'graph') return engine.getTeamGraph(a.teamId);
       if (a.action === 'telemetry') return engine.getTeamTelemetry(a.teamId);
-      if (a.action === 'repo_map') return engine.getTeamRepoMap(a.teamId);
+      if (a.action === 'repo_map') return engine.getTeamRepoMap(a.teamId, { refresh: a.refresh === true });
       if (a.action === 'accept_checked') return engine.acceptAllChecked(a.teamId, { actor });
       if (a.action === 'merge_preview' || a.action === 'merge_apply') {
         return engine.mergeTeam(a.teamId, {

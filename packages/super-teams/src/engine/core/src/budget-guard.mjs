@@ -30,12 +30,17 @@ export function normalizeBudgetConfig(raw = {}) {
 
 export function extractTotalTokens(usage) {
   if (!usage || typeof usage !== 'object') return 0;
-  const candidates = [usage.totalTokens, usage.total_tokens, usage.total];
+  const src = usage.total && typeof usage.total === 'object'
+    ? usage.total
+    : (usage.total_token_usage && typeof usage.total_token_usage === 'object'
+        ? usage.total_token_usage
+        : (usage.last && typeof usage.last === 'object' ? usage.last : usage));
+  const candidates = [src.totalTokens, src.total_tokens, src.total];
   for (const val of candidates) {
     if (typeof val === 'number' && Number.isFinite(val) && val >= 0) return Math.trunc(val);
   }
-  const input = Number(usage.inputTokens ?? usage.input_tokens ?? 0);
-  const output = Number(usage.outputTokens ?? usage.output_tokens ?? 0);
+  const input = Number(src.inputTokens ?? src.input_tokens ?? src.prompt_tokens ?? 0);
+  const output = Number(src.outputTokens ?? src.output_tokens ?? src.completion_tokens ?? 0);
   if (Number.isFinite(input) && Number.isFinite(output) && input >= 0 && output >= 0) {
     return Math.trunc(input + output);
   }

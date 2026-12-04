@@ -157,20 +157,120 @@ export class DeliveryService {
     return signoff;
   }
 
-  _buildCheckEvidence(integrationCheckResult, frozenCriteria = null, explicitCheckId = null) {
-    const checkEvidence = {};
-    if (!integrationCheckResult) return checkEvidence;
-    checkEvidence.__integration__ = integrationCheckResult;
-    checkEvidence.integration = integrationCheckResult;
-    const rawId = explicitCheckId ?? integrationCheckResult.id ?? null;
-    if (typeof rawId === 'string' && rawId.trim()) {
-      checkEvidence[rawId.trim()] = integrationCheckResult;
+  _assertTeamNotCancelled(team, actionLabel = 'modify delivery state') {
+    if (team?.control === 'cancel') {
+      throw Object.assign(
+        new Error(`Team ${team.id} is cancelled and cannot ${actionLabel}`),
+        { code: 'TEAM_CANCELLED', status: 409, teamId: team.id },
+      );
     }
-    for (const crit of frozenCriteria?.criteria ?? []) {
-      if (crit?.verificationMode === 'check' && crit.checkId === 'integration') {
-        checkEvidence[crit.checkId] = integrationCheckResult;
+  }
+
+  _buildCheckEvidence(integrationCheckResult, frozenCriteria = null, explicitCheckId = null, { candidate = null, tasks = [] } = {}) {
+    const checkEvidence = Object.create(null);
+    const forbiddenKey = k => !k || k === '__proto__' || k === 'constructor' || k === 'prototype';
+    const inferLegacyNamedCheckIds = () => {
+      if (!integrationCheckResult || !candidate?.goalEvaluation?.itemResults || !Array.isArray(frozenCriteria?.criteria)) {
+        return [];
+      }
+      const critById = new Map(frozenCriteria.criteria.map(c => [c.id, c]));
+      const outStdoutSha = integrationCheckResult.evidence?.output?.stdout?.sha256 ?? null;
+      const outStderrSha = integrationCheckResult.evidence?.output?.stderr?.sha256 ?? null;
+      const recovered = [];
+      for (const item of candidate.goalEvaluation.itemResults) {
+        if (!item || item.status !== 'verified' || item.detail?.passed !== true) continue;
+        if (item.detail?.commitOid && integrationCheckResult.commitOid && item.detail.commitOid !== integrationCheckResult.commitOid) continue;
+        const crit = critById.get(item.id);
+        const cid = typeof crit?.checkId === 'string' ? crit.checkId.trim() : '';
+        if (!cid || cid === 'integration' || forbiddenKey(cid)) continue;
+        const detStdoutSha = item.detail?.evidence?.output?.stdout?.sha256 ?? null;
+        const detStderrSha = item.detail?.evidence?.output?.stderr?.sha256 ?? null;
+        if (detStdoutSha === outStdoutSha && detStderrSha === outStderrSha) {
+          recovered.push(cid);
+        }
+      }
+      const unique = [...new Set(recovered)];
+      return unique.length === 1 ? unique : [];
+    };
+
+    const integrationRegisteredIds = new Set();
+    if (integrationCheckResult) {
+      const explicit = typeof explicitCheckId === 'string' && explicitCheckId.trim() ? explicitCheckId.trim() : null;
+      const fromResult = typeof integrationCheckResult.id === 'string' && integrationCheckResult.id.trim()
+        ? integrationCheckResult.id.trim()
+        : null;
+      const resolvedId = explicit ?? fromResult;
+      if (resolvedId && !forbiddenKey(resolvedId)) {
+        // 具名集成检查仅登记自身 ID，绝不污染通用 integration 槽位
+        checkEvidence[resolvedId] = integrationCheckResult;
+        integrationRegisteredIds.add(resolvedId);
+      } else {
+        checkEvidence.integration = integrationCheckResult;
+        integrationRegisteredIds.add('integration');
+        // 0.23.0 升级兼容：历史未持久化 integrationCheck.id 时，仅恢复经当年同候选同输出摘要验证过的自定义 checkId
+        for (const legacyCid of inferLegacyNamedCheckIds()) {
+          checkEvidence[legacyCid] = {
+            ...integrationCheckResult,
+            id: legacyCid,
+            recoveredFromLegacyEvaluation: true,
+          };
+          integrationRegisteredIds.add(legacyCid);
+        }
       }
     }
+
+    const candEntrySnapByTask = candidate && Array.isArray(candidate.entries)
+      ? new Map(candidate.entries.map(e => [e.taskId, e.snapshotId ?? null]))
+      : null;
+
+    for (const task of tasks ?? []) {
+      if (!task || task.state !== 'accepted') continue;
+      if (task.acceptance?.acknowledgeHostFailure === true) continue;
+      if (task.verification?.artifactOnly === true) continue;
+      if (task.verification?.passed !== true || task.verification?.status !== 'passed') continue;
+      if (candEntrySnapByTask) {
+        if (!candEntrySnapByTask.has(task.id)) continue;
+        if (candEntrySnapByTask.get(task.id) !== (task.acceptance?.snapshotId ?? null)) continue;
+      }
+      const execChecks = Array.isArray(task.verification?.checks) ? task.verification.checks : [];
+      for (const c of execChecks) {
+        if (!c || (c.type !== 'node_test' && c.type !== 'command_test')) continue;
+        const cid = typeof c.id === 'string' ? c.id.trim() : '';
+        if (!cid || forbiddenKey(cid)) continue;
+        if (integrationRegisteredIds.has(cid)) continue;
+        const taskEv = {
+          id: cid,
+          type: c.type,
+          path: c.path ?? null,
+          passed: c.passed === true,
+          status: c.passed === true ? 'passed' : 'failed',
+          taskId: task.id,
+          snapshotId: task.acceptance?.snapshotId ?? null,
+          commitOid: candidate?.commitOid ?? null,
+          evidence: c.evidence ?? null,
+          ...(c.command ?? c.evidence?.command ? { command: c.command ?? c.evidence?.command } : {}),
+          ...(c.args ?? c.evidence?.args ? { args: c.args ?? c.evidence?.args } : {}),
+          ...(c.sourceId ?? c.evidence?.sourceId ? { sourceId: c.sourceId ?? c.evidence?.sourceId } : {}),
+          ...(c.scriptSha256 ?? c.evidence?.scriptSha256 ? { scriptSha256: c.scriptSha256 ?? c.evidence?.scriptSha256 } : {}),
+        };
+        if (!Object.hasOwn(checkEvidence, cid)) {
+          checkEvidence[cid] = taskEv;
+        } else {
+          const prev = checkEvidence[cid];
+          if (prev?.taskId && prev.taskId !== task.id) {
+            checkEvidence[cid] = {
+              id: cid,
+              passed: false,
+              status: 'ambiguous_check_id',
+              conflictTaskIds: [...new Set([...(prev.conflictTaskIds ?? [prev.taskId]), task.id])],
+            };
+          } else if (prev?.status === 'ambiguous_check_id') {
+            prev.conflictTaskIds = [...new Set([...(prev.conflictTaskIds ?? []), task.id])];
+          }
+        }
+      }
+    }
+
     return checkEvidence;
   }
 
@@ -240,6 +340,8 @@ export class DeliveryService {
       if (
         !cur
         || cur.state !== 'accepted'
+        || cur.control === 'cancel'
+        || Boolean(cur.executionUnresolved)
         || curSnap !== (exp.snapshotId ?? null)
         || curAttemptId !== (exp.attemptId ?? null)
         || curAccGen !== expGen
@@ -268,6 +370,7 @@ export class DeliveryService {
       throw new Error('allowPartial must be a boolean');
     }
     const team = this._team(teamId);
+    this._assertTeamNotCancelled(team, 'create a delivery candidate');
     if (team.workspaceMode !== 'git-worktree' || !team.repoPath || !team.baseCommit) {
       throw new Error('Delivery candidates require a workspaceMode="git-worktree" team');
     }
@@ -393,12 +496,6 @@ export class DeliveryService {
       .filter(t => !selectedIdSet.has(t.id))
       .map(t => ({ taskId: t.id, title: t.title, state: t.state, executionUnresolved: Boolean(t.executionUnresolved) }));
 
-    const checkEvidence = this._buildCheckEvidence(
-      assembled.integrationCheck,
-      frozenCriteria,
-      integrationCheck?.id ?? null,
-    );
-
     const fencingLedger = selectedExpectations;
     const fencingHash = computeFencingHash(fencingLedger);
 
@@ -438,6 +535,8 @@ export class DeliveryService {
     let candidate;
     try {
       candidate = this.store.transaction(() => {
+        const liveTeam = this._team(team.id);
+        this._assertTeamNotCancelled(liveTeam, 'create a delivery candidate');
         const liveTasks = this.store.teamTasks(team.id);
         for (const exp of selectedExpectations) {
           const cur = liveTasks.find(t => t.id === exp.taskId);
@@ -448,6 +547,7 @@ export class DeliveryService {
           if (
             !cur
             || cur.state !== 'accepted'
+            || cur.control === 'cancel'
             || curSnap !== exp.snapshotId
             || curAttemptId !== exp.attemptId
             || curGen !== exp.attemptGeneration
@@ -506,6 +606,12 @@ export class DeliveryService {
         candidateDraft.isPartial = liveUnaccepted.length > 0;
 
         const signoffs = this.store.criteriaSignoffs(team.id);
+        const checkEvidence = this._buildCheckEvidence(
+          assembled.integrationCheck,
+          frozenCriteria,
+          integrationCheck?.id ?? null,
+          { candidate: candidateDraft, tasks: liveTasks },
+        );
         const goalEvaluation = evaluateGoalCriteria({
           frozenCriteria,
           candidate: candidateDraft,
@@ -555,7 +661,7 @@ export class DeliveryService {
     const frozenCriteria = this.store.latestGoalCriteria(team.id);
     const allTasks = this.store.teamTasks(team.id);
     const signoffs = this.store.criteriaSignoffs(team.id);
-    const checkEvidence = this._buildCheckEvidence(cand.integrationCheck, frozenCriteria);
+    const checkEvidence = this._buildCheckEvidence(cand.integrationCheck, frozenCriteria, null, { candidate: cand, tasks: allTasks });
     const liveEvaluation = evaluateGoalCriteria({
       frozenCriteria,
       candidate: cand,
@@ -595,6 +701,7 @@ export class DeliveryService {
   } = {}) {
     return this.store.transaction(() => {
       const team = this._team(teamId);
+      this._assertTeamNotCancelled(team, 'approve a delivery candidate');
       const candidate = this.store.candidate(candidateId);
       if (!candidate || candidate.teamId !== team.id) {
         throw new Error(`Candidate not found in team: ${candidateId}`);
@@ -626,7 +733,7 @@ export class DeliveryService {
         );
       }
       const signoffs = this.store.criteriaSignoffs(team.id);
-      const checkEvidence = this._buildCheckEvidence(candidate.integrationCheck, frozenCriteria);
+      const checkEvidence = this._buildCheckEvidence(candidate.integrationCheck, frozenCriteria, null, { candidate, tasks: allTasks });
       const liveGoalEvaluation = evaluateGoalCriteria({
         frozenCriteria,
         candidate,
@@ -767,6 +874,8 @@ export class DeliveryService {
         });
 
         try {
+          const liveTeam = this._team(team.id);
+          this._assertTeamNotCancelled(liveTeam, 'publish a delivery candidate');
           const liveTasks = this.store.teamTasks(team.id);
           this._assertCandidateTasksCurrent(candidate, liveTasks);
           const omittedTasks = this._collectOmittedTeamTasks(candidate, liveTasks);
@@ -807,7 +916,7 @@ export class DeliveryService {
       });
 
       if (prepared.replayIntent) {
-        const { candidate, targetRef, replayIntent } = prepared;
+        const { team, candidate, targetRef, replayIntent } = prepared;
         const observedOid = await inspectLocalRef({ repoPath: candidate.repoPath, ref: targetRef });
         if (observedOid !== candidate.commitOid) {
           throw Object.assign(
@@ -815,11 +924,36 @@ export class DeliveryService {
             { code: 'EXTERNAL_DRIFT', observedOid, expectedOid: candidate.commitOid },
           );
         }
-        const persistedGoalPassed = replayIntent.goalPassed !== undefined && replayIntent.goalPassed !== null
-          ? Boolean(replayIntent.goalPassed)
-          : (candidate.localPublish?.goalPassed !== undefined && candidate.localPublish?.goalPassed !== null
-              ? Boolean(candidate.localPublish.goalPassed)
-              : Boolean(candidate.goalEvaluation?.goalPassed));
+        let persistedGoalPassed;
+        if (typeof replayIntent.goalPassed === 'boolean') {
+          persistedGoalPassed = replayIntent.goalPassed;
+        } else if (
+          typeof candidate.localPublish?.goalPassed === 'boolean'
+          && (!candidate.localPublish.intentId || candidate.localPublish.intentId === replayIntent.id)
+        ) {
+          persistedGoalPassed = candidate.localPublish.goalPassed;
+        } else if (
+          team.lastLocalPublish?.intentId === replayIntent.id
+          && typeof team.lastLocalPublish?.goalPassed === 'boolean'
+        ) {
+          persistedGoalPassed = team.lastLocalPublish.goalPassed;
+        } else {
+          // 0.23.0 旧库兼容：若旧版回执未持久保存 goalPassed 布尔值，则基于当前已保存任务与签认实况重算而不盲目翻转
+          const frozenCriteria = this.store.latestGoalCriteria(team.id);
+          const allTasks = this.store.teamTasks(team.id);
+          const signoffs = this.store.criteriaSignoffs(team.id);
+          const checkEvidence = this._buildCheckEvidence(candidate.integrationCheck, frozenCriteria, null, { candidate, tasks: allTasks });
+          const liveEval = evaluateGoalCriteria({
+            frozenCriteria,
+            candidate,
+            tasks: allTasks,
+            checkEvidence,
+            signoffs,
+          });
+          persistedGoalPassed = frozenCriteria
+            ? Boolean(liveEval.goalPassed)
+            : Boolean(candidate.goalEvaluation?.goalPassed);
+        }
         return {
           ok: true,
           idempotentReplay: true,
@@ -872,7 +1006,7 @@ export class DeliveryService {
     const frozenCriteria = this.store.latestGoalCriteria(team.id);
     const allTasks = this.store.teamTasks(team.id);
     const signoffs = this.store.criteriaSignoffs(team.id);
-    const checkEvidence = this._buildCheckEvidence(freshCandidate.integrationCheck, frozenCriteria);
+    const checkEvidence = this._buildCheckEvidence(freshCandidate.integrationCheck, frozenCriteria, null, { candidate: freshCandidate, tasks: allTasks });
     const liveEval = evaluateGoalCriteria({
       frozenCriteria,
       candidate: freshCandidate,
@@ -1017,11 +1151,7 @@ export class DeliveryService {
     const frozenCriteria = this.store.latestGoalCriteria(team.id);
     const allTasks = this.store.teamTasks(team.id);
     const signoffs = this.store.criteriaSignoffs(team.id);
-    const checkEvidence = {};
-    if (candidate?.integrationCheck) {
-      checkEvidence.__integration__ = candidate.integrationCheck;
-      checkEvidence.integration = candidate.integrationCheck;
-    }
+    const checkEvidence = this._buildCheckEvidence(candidate?.integrationCheck ?? null, frozenCriteria, null, { candidate, tasks: allTasks });
     const goalEvaluation = evaluateGoalCriteria({
       frozenCriteria,
       candidate,

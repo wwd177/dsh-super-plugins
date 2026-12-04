@@ -78,6 +78,7 @@ const goalCriterionSchema = z.object({
   checkId: z.string().min(1).max(120).optional(),
   checkSpec: checkSchema.optional(),
   taskId: z.string().min(1).max(120).optional(),
+  taskKey: z.string().min(1).max(100).optional(),
   signoffRole: z.string().min(1).max(120).optional(),
 }).strict();
 
@@ -106,6 +107,7 @@ const primaryRawDefinitions = [
       targetAction: z.string().min(1).max(120).optional(),
       actionGroup: z.string().min(1).max(60).optional(),
       topologyInput: z.record(z.string(), z.unknown()).optional(),
+      refresh: z.boolean().optional(),
       contextSliceMode: z.enum(['default', 'contract-first']).optional(),
       prefixCacheMode: z.enum(['legacy', 'stable-first']).optional(),
       autoRepoMap: z.boolean().optional(),
@@ -172,6 +174,12 @@ const primaryRawDefinitions = [
       envVars: z.record(z.string(), z.string()).optional(),
       approvedBy: z.string().min(1).max(200).optional(),
       requireGoalPassed: z.boolean().optional(),
+      goalCriteria: z.object({
+        rawGoal: z.string().optional(),
+        criteria: z.array(goalCriterionSchema).max(32).optional(),
+        dispositions: z.array(unmappedDispositionSchema).max(32).optional(),
+        confirmedBy: z.string().min(1).max(200).optional(),
+      }).strict().optional(),
       members: z.array(z.object({
         name: z.string().min(1),
         role: z.string().min(1),

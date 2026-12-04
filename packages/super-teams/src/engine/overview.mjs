@@ -86,6 +86,36 @@ export function buildInspection(task,{budgetBytes=16384}={}) {
   const runtimeError=task.runtimeError??(task.completionStatus==='failed'?task.error:null);
   value.execution={completionStatus:task.completionStatus??'unknown',error:runtimeError?text(runtimeError,256):null,unresolved:task.executionUnresolved??'unknown',stopAssurance:task.stopCertified===true?'certified':task.stopCertified===false?'not-certified':'unknown'};
   if(task.usage!==undefined)value.execution.usage=structuredClone(task.usage);
+  const hist=Array.isArray(task.attemptHistory)?task.attemptHistory:null;
+  const ledger=Array.isArray(task.attemptTelemetryLedger)?task.attemptTelemetryLedger:null;
+  const attemptCount=hist?.length??(ledger?.length??Math.max((task.reworkCount??0)+(task.retryCount??0)+(task.attemptId?1:0),0));
+  let totalAttemptTokens=null;
+  if(hist?.length||ledger?.length){
+    let sum=0,anyKnown=false;
+    for(const item of (hist?.length?hist:ledger)){
+      const tTok=item?.normalizedUsage?.totalTokens;
+      if(typeof tTok==='number'&&Number.isFinite(tTok)){sum+=tTok;anyKnown=true;}
+    }
+    if(anyKnown)totalAttemptTokens=sum;
+  }
+  if(totalAttemptTokens===null){
+    const rawTotal=task.normalizedUsage?.totalTokens??task.usage?.totalTokens??task.usage?.total_tokens;
+    if(typeof rawTotal==='number'&&Number.isFinite(rawTotal))totalAttemptTokens=rawTotal;
+  }
+  const snapDiagSummary=task.snapshotImportDiagnostic?{
+    dependencyTaskId:task.snapshotImportDiagnostic.dependencyTaskId??null,
+    offendingFile:task.snapshotImportDiagnostic.offendingFile??null,
+    repoPath:task.snapshotImportDiagnostic.repoPath??null,
+    suggestedImportPath:task.snapshotImportDiagnostic.suggestedImportPath??null,
+    message:text(task.snapshotImportDiagnostic.message??'',256),
+  }:null;
+  value.attemptSummary={
+    attemptCount,
+    reworkCount:Number(task.reworkCount??0),
+    firstAttemptOutcome:hist?.[0]?.outcome??ledger?.[0]?.outcome??(task.reworkCount>0?'failed':(task.state??null)),
+    totalTokens:totalAttemptTokens,
+    ...(snapDiagSummary?{snapshotImportDiagnostic:snapDiagSummary}:{}),
+  };
   if(runtimeError&&value.execution.error!==runtimeError)value.omittedFields.push('runtimeError.details');
   for(const key of ['title','goal','summary','error']){
     const original=typeof task[key]==='string'?task[key]:task[key]?.text??(task[key]?JSON.stringify(task[key]):'');
@@ -118,7 +148,7 @@ export function buildInspection(task,{budgetBytes=16384}={}) {
   if(size(value)+32>budgetBytes&&value.execution.usage!==undefined){delete value.execution.usage;value.omittedFields.push('usage');}
   if(size(value)+32>budgetBytes&&value.recovery){value.recovery={kind:value.recovery.kind};value.omittedFields.push('recovery.details');}
   if(size(value)+32>budgetBytes&&value.budgetDetails){delete value.budgetDetails.budgetBreakdown;value.omittedFields.push('budgetDetails.budgetBreakdown');value.budgetDetails.evidence='/api/tasks/'+task.id;}
-  for(const key of ['unresolvedResolution','checks','goal','summary','error','resultFile','dependsOn','title','updatedAt','teamId','memberId','attemptPreimageHash','artifactDigest','attemptGeneration','threadId','turnId','attemptId']){
+  for(const key of ['attemptSummary','unresolvedResolution','checks','goal','summary','error','resultFile','dependsOn','title','updatedAt','teamId','memberId','attemptPreimageHash','artifactDigest','attemptGeneration','threadId','turnId','attemptId']){
     if(size(value)+32<=budgetBytes)break;
     delete value[key];value.omittedFields.push(key);
   }
@@ -129,7 +159,7 @@ export function buildInspection(task,{budgetBytes=16384}={}) {
     // abandonment scope before optional identities or narrative metadata.
     delete value.control;delete value.executionUnresolved;
     delete value.attemptGeneration;delete value.attemptPreimageHash;delete value.artifactDigest;
-    delete value.recovery;
+    delete value.recovery;delete value.attemptSummary;
     value.omittedFields=[...new Set(value.omittedFields.filter(key=>['checks','acceptance.details','abandonment.details','verification.details'].includes(key)).concat('task.metadata'))];
     if(value.acceptance){delete value.acceptance.actor;delete value.acceptance.actorAssurance;value.acceptance.reason=value.acceptance.reason?text(value.acceptance.reason,40):null;}
     delete value.verification.fileCount;delete value.verification.checkCount;

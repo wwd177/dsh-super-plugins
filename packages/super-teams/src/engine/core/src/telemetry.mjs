@@ -196,12 +196,117 @@ function aggregateNormalizedUsage(items = []) {
   };
 }
 
+function countTaskAttempts(task, events = []) {
+  if (Array.isArray(task?.attemptTelemetryLedger) && task.attemptTelemetryLedger.length > 0) {
+    const seen = new Set();
+    let count = 0;
+    for (const rec of task.attemptTelemetryLedger) {
+      if (rec?.attemptId) {
+        if (seen.has(rec.attemptId)) continue;
+        seen.add(rec.attemptId);
+      }
+      count++;
+    }
+    return count;
+  }
+  const dispatchEvents = (events ?? []).filter(e => e?.type === 'dispatch-intent').length;
+  if (dispatchEvents > 0) return dispatchEvents;
+  return Math.max((task?.reworkCount ?? 0) + (task?.retryCount ?? 0) + (task?.attemptId ? 1 : 0), task?.normalizedUsage?.known ? 1 : 0);
+}
+
+function parseTsMs(iso) {
+  if (typeof iso !== 'string' || !iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function computeTaskTimingSummary(task, events = []) {
+  const attemptStarts = [];
+  const attemptResults = [];
+  const reworkRequests = [];
+  let acceptedAtMs = parseTsMs(task?.acceptance?.at);
+
+  for (const ev of events ?? []) {
+    const ms = parseTsMs(ev?.at);
+    if (ms === null) continue;
+    if (ev.type === 'control-resume' || ev.type === 'dispatch-intent' || ev.type === 'host-started') {
+      attemptStarts.push(ms);
+    } else if (ev.type === 'execution-result') {
+      attemptResults.push({ ms, state: ev.state ?? null, error: ev.error ?? null, attemptId: ev.attemptId ?? null });
+    } else if (ev.type === 'rework-requested') {
+      reworkRequests.push(ms);
+    } else if (ev.type === 'accepted' && acceptedAtMs === null) {
+      acceptedAtMs = ms;
+    }
+  }
+
+  for (const rec of task?.attemptTelemetryLedger ?? []) {
+    const s = parseTsMs(rec?.startedAt);
+    const f = parseTsMs(rec?.finishedAt);
+    if (s !== null) attemptStarts.push(s);
+    if (f !== null) attemptResults.push({ ms: f, state: rec.outcome ?? null, error: rec.error ?? null, attemptId: rec.attemptId ?? null });
+  }
+  const directStart = parseTsMs(task?.startedAt);
+  if (directStart !== null) attemptStarts.push(directStart);
+  const directFinish = parseTsMs(task?.finishedAt);
+  if (directFinish !== null) attemptResults.push({ ms: directFinish, state: task?.state ?? null, error: task?.error ?? null, attemptId: task?.attemptId ?? null });
+
+  const firstStartMs = attemptStarts.length ? Math.min(...attemptStarts) : null;
+  const latestFinishMs = attemptResults.length ? Math.max(...attemptResults.map(r => r.ms)) : null;
+
+  let decisionWaitMs = 0;
+  if (reworkRequests.length > 0) {
+    const sortedReq = [...reworkRequests].sort((a, b) => a - b);
+    const sortedRes = [...attemptResults].sort((a, b) => a.ms - b.ms);
+    for (const reqMs of sortedReq) {
+      const priorRes = sortedRes.filter(r => r.ms <= reqMs).at(-1);
+      if (priorRes) decisionWaitMs += Math.max(0, reqMs - priorRes.ms);
+    }
+  } else if (Array.isArray(task?.reworkHistory) && task.reworkHistory.length > 0) {
+    const sortedRes = [...attemptResults].sort((a, b) => a.ms - b.ms);
+    for (const rh of task.reworkHistory) {
+      const reqMs = parseTsMs(rh?.at);
+      if (reqMs === null) continue;
+      const priorRes = sortedRes.filter(r => r.ms <= reqMs && (!rh.priorAttemptId || !r.attemptId || r.attemptId === rh.priorAttemptId)).at(-1);
+      if (priorRes) decisionWaitMs += Math.max(0, reqMs - priorRes.ms);
+    }
+  }
+
+  const ledger = Array.isArray(task?.attemptTelemetryLedger) ? task.attemptTelemetryLedger : [];
+  let firstAttemptOutcome = null;
+  if (ledger.length > 0) {
+    firstAttemptOutcome = ledger[0].outcome ?? null;
+  } else if (attemptResults.length > 0) {
+    const earliest = [...attemptResults].sort((a, b) => a.ms - b.ms)[0];
+    firstAttemptOutcome = earliest.state ?? null;
+  } else if (task?.reworkCount > 0) {
+    firstAttemptOutcome = 'failed';
+  } else if (['checked', 'submitted', 'accepted', 'failed', 'cancelled'].includes(task?.state)) {
+    firstAttemptOutcome = task.state;
+  }
+
+  return {
+    firstStartMs,
+    acceptedAtMs,
+    latestFinishMs,
+    decisionWaitMs: Math.round(decisionWaitMs),
+    firstAttemptOutcome,
+    firstPass: firstAttemptOutcome === 'checked' || firstAttemptOutcome === 'submitted' || firstAttemptOutcome === 'accepted',
+  };
+}
+
 /**
  * 汇总团队级四段耗时、关键路径、分类 Token、Cache 命中率与事件落盘诊断，不含猜测数字。
  */
-export function summarizeTeamTelemetry({ team = null, tasks = [], plannerMetrics = [] } = {}) {
+export function summarizeTeamTelemetry({ team = null, tasks = [], plannerMetrics = [], taskEventsById = null } = {}) {
   const list = Array.isArray(tasks) ? tasks : [];
   const plannerTurns = Array.isArray(plannerMetrics) ? plannerMetrics : (Array.isArray(team?.plannerMetrics) ? team.plannerMetrics : []);
+  const eventsLookup = taskEventsById && typeof taskEventsById === 'object' ? taskEventsById : null;
+  const getTaskEvents = id => {
+    if (!eventsLookup || !id) return [];
+    if (eventsLookup instanceof Map) return eventsLookup.get(id) ?? [];
+    return Array.isArray(eventsLookup[id]) ? eventsLookup[id] : [];
+  };
 
   const integratorTasks = list.filter(t => (
     typeof t?.executionRole === 'string' && t.executionRole
@@ -215,6 +320,13 @@ export function summarizeTeamTelemetry({ team = null, tasks = [], plannerMetrics
   let eventCount = 0, eventSyncWriteMs = 0, eventMaxSyncWriteMs = 0;
   let watchdogAlertsCount = 0;
   let bottleneckTask = null;
+  let totalAttempts = 0;
+  let reworkTotal = 0;
+  let totalDecisionWaitMs = 0;
+  const teamStartCandidates = [];
+  const teamFinishCandidates = [];
+  const teamAcceptCandidates = [];
+  const perTaskAttempts = [];
 
   for (const t of list) {
     const pt = t?.phaseTimings ?? {};
@@ -251,6 +363,38 @@ export function summarizeTeamTelemetry({ team = null, tasks = [], plannerMetrics
         verifyMs: pt.verifyMs ?? null,
       };
     }
+
+    const evs = getTaskEvents(t.id);
+    const attemptCount = countTaskAttempts(t, evs);
+    totalAttempts += attemptCount;
+    reworkTotal += Number(t?.reworkCount || 0);
+    const timing = computeTaskTimingSummary(t, evs);
+    if (timing.firstStartMs !== null) teamStartCandidates.push(timing.firstStartMs);
+    if (timing.latestFinishMs !== null) teamFinishCandidates.push(timing.latestFinishMs);
+    if (timing.acceptedAtMs !== null) teamAcceptCandidates.push(timing.acceptedAtMs);
+    totalDecisionWaitMs += timing.decisionWaitMs;
+
+    const taskUsage = aggregateNormalizedUsage([t]);
+    const actualElapsedMs = timing.firstStartMs !== null
+      ? Math.max(0, (timing.acceptedAtMs ?? timing.latestFinishMs ?? timing.firstStartMs) - timing.firstStartMs)
+      : (dur > 0 ? dur : null);
+    perTaskAttempts.push({
+      taskId: t.id,
+      title: t.title ?? '',
+      state: t.state ?? null,
+      attemptCount,
+      reworkCount: Number(t?.reworkCount || 0),
+      retryCount: Number(t?.retryCount || 0),
+      firstAttemptOutcome: timing.firstAttemptOutcome,
+      firstPass: timing.firstPass,
+      totalTokens: taskUsage.totalTokens,
+      inputTokens: taskUsage.inputTokens,
+      cachedInputTokens: taskUsage.cachedInputTokens,
+      outputTokens: taskUsage.outputTokens,
+      actualElapsedMs,
+      finalDurationMs: dur > 0 ? dur : null,
+      decisionWaitMs: timing.decisionWaitMs,
+    });
   }
 
   let plannerWallMs = 0;
@@ -277,9 +421,26 @@ export function summarizeTeamTelemetry({ team = null, tasks = [], plannerMetrics
   const workerCriticalPathMs = computeCriticalPathMs(list);
   const estimatedEndToEndMs = plannerWallMs + workerCriticalPathMs;
 
+  const startedAtMs = teamStartCandidates.length ? Math.min(...teamStartCandidates) : null;
+  const allAccepted = list.length > 0 && list.every(t => t?.state === 'accepted') && teamAcceptCandidates.length === list.length;
+  const allAcceptedAtMs = allAccepted ? Math.max(...teamAcceptCandidates) : null;
+  const latestFinishedAtMs = teamFinishCandidates.length ? Math.max(...teamFinishCandidates) : null;
+
+  const actualDeliveryTiming = {
+    startedAt: startedAtMs !== null ? new Date(startedAtMs).toISOString() : null,
+    allAcceptedAt: allAcceptedAtMs !== null ? new Date(allAcceptedAtMs).toISOString() : null,
+    latestFinishedAt: latestFinishedAtMs !== null ? new Date(latestFinishedAtMs).toISOString() : null,
+    actualWallToAcceptanceMs: startedAtMs !== null && allAcceptedAtMs !== null ? Math.max(0, allAcceptedAtMs - startedAtMs) : null,
+    actualWallToFinishedMs: startedAtMs !== null && latestFinishedAtMs !== null ? Math.max(0, latestFinishedAtMs - startedAtMs) : null,
+    decisionWaitMs: Math.round(totalDecisionWaitMs),
+    criticalPathNote: '关键路径估算仅按各任务最终尝试耗时沿依赖 DAG 推算，不含返工与人工决策等待时间',
+  };
+
   return {
     teamId: team?.id ?? null,
     taskCount: list.length,
+    totalAttempts,
+    reworkTotal,
     criticalPathStatus: {
       valid: !hasCycle && missingDependencyCount === 0,
       hasCycle,
@@ -302,6 +463,8 @@ export function summarizeTeamTelemetry({ team = null, tasks = [], plannerMetrics
         verifyMs: maxVerifyMs,
       },
     },
+    actualDeliveryTiming,
+    perTaskAttempts,
     bottleneckTask,
     tokens: {
       planner: {

@@ -347,3 +347,10 @@ dialog form{margin:0}
 .v19-subpanel { margin-top: 0.65rem; padding-top: 0.6rem; border-top: 1px dashed var(--border, rgba(128,128,128,.28)); min-width: 0; }
 .v19-list { display: flex; flex-direction: column; gap: 0.35rem; margin: 0.35rem 0; min-width: 0; }
 .v19-item { padding: 0.45rem 0.6rem; border-radius: 6px; border: 1px solid var(--border, rgba(128,128,128,.22)); font-size: 0.84rem; overflow-wrap: anywhere; }
+.v23-telem-strip { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.35rem 0; }
+.v23-timeline { display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 0.45rem; margin: 0.55rem 0; }
+.v23-tl-step { padding: 0.45rem 0.6rem; border-radius: 8px; border: 1px solid var(--border, rgba(128,128,128,.25)); background: var(--surface, transparent); display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.8rem; }
+.v23-tl-step.done { border-color: #16a34a; background: rgba(22, 163, 74, 0.08); }
+.v23-tl-label { font-weight: 600; color: var(--text); }
+.v23-tl-detail { color: var(--muted); font-size: 0.76rem; overflow-wrap: anywhere; }
+.v23-snapshot-diag { display: flex; flex-direction: column; gap: 0.35rem; align-items: flex-start; }

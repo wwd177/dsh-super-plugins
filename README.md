@@ -12,9 +12,9 @@
 
 | 组件 | 包名与版本 | 核心职责 |
 | --- | --- | --- |
-| **SuperAgent 协作与交付** | `@local/dsh-superagent-menu` (`1.28.1-dsh.1`) | 对外统一为 **SuperAgent** 产品执行协议：目标拆解与原话必达门禁、契约驱动调度与拓扑选路（含校准档）、检查点安全续跑与成本路由策略、多语言行为测试与 Git Worktree 集成方法论；内置 3 套技能与聊天「＋」入口 |
-| **Super Teams 审阅工作台与共享内核** | `@local/dsh-super-teams` (`0.20.1-dsh.1`) | 搭载与 Codex 字节级锁定的共享内核 `engine-core 0.22.1`（Engine `0.23.1-dsh.1`）：修复全量 16 项交付完整性、目标验收拆解、跨会话绑定与重启游标重置、Pause/Resume 恢复与重试保留、有界 BFS 安全仓库地图及四段精确遥测缺陷，延续 `ContractSpec V1` 与严格 8 工具索引 |
-| **AI 智能体专用安装 Skill** | [`dsh-super-plugins-installer`](skills/dsh-super-plugins-installer/SKILL.md) (`1.7.1`) | 供其他 AI 智能体自动完成只读 `-Preflight` / `-Doctor` 检测、SQLite 守护锁序列化安装、备份、单入口自包含安装、多配置引用保护卸载与逐文件 SHA-256 校验 |
+| **SuperAgent 协作与交付** | `@local/dsh-superagent-menu` (`1.28.2-dsh.1`) | 对外统一为 **SuperAgent** 产品执行协议：目标拆解、建队即冻结 `goalCriteria` 与原话必达门禁、契约驱动调度与拓扑选路（含校准档）、检查点安全续跑与成本路由策略、多语言行为测试与 Git Worktree 集成方法论；内置 3 套技能与聊天「＋」入口 |
+| **Super Teams 审阅工作台与共享内核** | `@local/dsh-super-teams` (`0.20.2-dsh.1`) | 搭载与 Codex 字节级锁定的共享内核 `engine-core 0.22.2`（Engine `0.23.2-dsh.1`）：新增 `git-worktree` 双路径依赖交接与误引自愈诊断、发布前 `TEAM_CANCELLED` 防护与 `{taskId, checkId, checkSpec}` 逐项交集验收、真实消耗与预算设定分离看板及 4 段尝试时间线，延续 `ContractSpec V1` 与严格 8 工具索引 |
+| **AI 智能体专用安装 Skill** | [`dsh-super-plugins-installer`](skills/dsh-super-plugins-installer/SKILL.md) (`1.7.2`) | 供其他 AI 智能体自动完成只读 `-Preflight` / `-Doctor` 检测、SQLite 守护锁序列化安装、备份、单入口自包含安装、多配置引用保护卸载与逐文件 SHA-256 校验 |
 
 ---
 

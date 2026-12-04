@@ -12,9 +12,9 @@ Runs directly inside the DeepSeek Harness Cordis host process — **zero externa
 
 | Component | Package & Version | Role |
 | --- | --- | --- |
-| **SuperAgent Workflow & Protocol** | `@local/dsh-superagent-menu` (`1.28.1-dsh.1`) | Unified **SuperAgent** execution protocol: goal criteria freezing (R2), contract-first & calibrated topology routing, safe checkpoint resumption & cost routing policy, evidence-based verification gates, and Git worktree delivery methodology; includes 3 skills plus `+` menu actions |
-| **Super Teams Review Workbench & Shared Core** | `@local/dsh-super-teams` (`0.20.1-dsh.1`) | Powered by SHA-256 locked shared `engine-core 0.22.1` (`Engine 0.23.1-dsh.1`): resolves all 16 audit findings across delivery completeness gates, strict criteria binding, cross-chat session inheritance & poll cursor reset, resume/retry preservation, bounded BFS repo maps, and null-safe telemetry atop `ContractSpec V1`, strict 8-tool progressive disclosure, and zero-inheritance isolation |
-| **AI Agent Installer Skill** | [`dsh-super-plugins-installer`](skills/dsh-super-plugins-installer/SKILL.md) (`1.7.1`) | Dedicated skill for any AI coding agent to run read-only `--preflight`/`--doctor` audits, install, verify, or multi-profile-safely uninstall via SQLite lock guard and profile-only purge protection |
+| **SuperAgent Workflow & Protocol** | `@local/dsh-superagent-menu` (`1.28.2-dsh.1`) | Unified **SuperAgent** execution protocol: early goal criteria freezing (R2), contract-first & calibrated topology routing, safe checkpoint resumption & cost routing policy, evidence-based verification gates, and Git worktree delivery methodology; includes 3 skills plus `+` menu actions |
+| **Super Teams Review Workbench & Shared Core** | `@local/dsh-super-teams` (`0.20.2-dsh.1`) | Powered by SHA-256 locked shared `engine-core 0.22.2` (`Engine 0.23.2-dsh.1`): adds `git-worktree` dual-path dependency handoff & auto-rework diagnostics, pre-publish `TEAM_CANCELLED` guards & itemized `{taskId, checkId, checkSpec}` intersection criteria checks, and budget-vs-telemetry separation UX atop `ContractSpec V1`, strict 8-tool progressive disclosure, and zero-inheritance isolation |
+| **AI Agent Installer Skill** | [`dsh-super-plugins-installer`](skills/dsh-super-plugins-installer/SKILL.md) (`1.7.2`) | Dedicated skill for any AI coding agent to run read-only `--preflight`/`--doctor` audits, install, verify, or multi-profile-safely uninstall via SQLite lock guard and profile-only purge protection |
 
 ---
 

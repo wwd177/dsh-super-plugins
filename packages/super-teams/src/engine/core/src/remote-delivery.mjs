@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { ZERO_OID, runGit, sanitizeSuperagentBranch } from './git-worktree.mjs';
 import { assertApprovalValid } from './delivery-candidate.mjs';
+import { evaluateGoalCriteria } from './goal-criteria.mjs';
 import { reconcileGitHubPrReadOnly, createGhReadOnlyTransport, validateRepoSlug } from './github-readonly.mjs';
 
 const now = () => new Date().toISOString();
@@ -102,6 +103,15 @@ export class RemoteDeliveryService {
     this.publisherIdentity = publisherIdentity;
   }
 
+  _assertTeamNotCancelled(team, actionLabel = 'perform remote delivery action') {
+    if (team?.control === 'cancel') {
+      throw Object.assign(
+        new Error(`Team ${team.id} is cancelled and cannot ${actionLabel}`),
+        { code: 'TEAM_CANCELLED', status: 409, teamId: team.id },
+      );
+    }
+  }
+
   _assertRepoAllowed(team, repo) {
     const safeRepo = validateRepoSlug(repo);
     const norm = safeRepo.toLowerCase();
@@ -153,6 +163,7 @@ export class RemoteDeliveryService {
     publisherEnv = {},
   } = {}) {
     const team = this.engine._team(teamId);
+    this._assertTeamNotCancelled(team, 'push a candidate remotely');
     const allowedRepo = this._assertRepoAllowed(team, repo);
     const safeRemoteUrl = validateRemoteUrl(remoteUrl);
     const sanitized = resolveRemoteTargetRef(stableBranch, candidateId, team.id);
@@ -161,134 +172,177 @@ export class RemoteDeliveryService {
     const expectedOld = parseExpectedOldOid(expectedOldOid);
     const streamId = deliveryStreamId || `stream-${team.id}-${targetBranch}`;
 
-    const prepared = this.store.transaction(() => {
-      const candidate = this.store.candidate(candidateId);
-      if (!candidate || candidate.teamId !== team.id) {
-        throw new Error(`Candidate not found in team: ${candidateId}`);
-      }
-      const stream = this._getOrCreateStream(team.id, streamId, { repo: allowedRepo, stableBranch: targetBranch });
-      if (stream.repo && stream.repo.toLowerCase() !== allowedRepo.toLowerCase()) {
-        throw Object.assign(
-          new Error(`Delivery stream ${stream.id} is bound to repo "${stream.repo}", cannot write "${allowedRepo}"`),
-          { code: 'STREAM_REPO_MISMATCH' },
-        );
-      }
-      if (stream.state === 'frozen_external_drift') {
-        throw Object.assign(
-          new Error(`Delivery stream ${stream.id} is frozen due to external drift (observed head ${stream.actualRemoteHead}); resolve drift before writing`),
-          { code: 'STREAM_FROZEN_EXTERNAL_DRIFT', stream },
-        );
-      }
-      const pendingPush = (this.store.teamRemotePushIntents?.(team.id) ?? [])
-        .find(i => i.deliveryStreamId === stream.id && i.status === 'pending_remote');
-      if (pendingPush) {
-        throw Object.assign(
-          new Error(`Delivery stream ${stream.id} already has an unresolved remote push intent (${pendingPush.id}); run reconcileRemoteIntents first`),
-          { code: 'REMOTE_PUSH_IN_FLIGHT', intentId: pendingPush.id },
-        );
-      }
-      const approval = this.store.candidateApproval(approvalId);
-      const frozenCriteria = this.store.latestGoalCriteria(team.id);
-      assertApprovalValid({
-        approval,
-        candidate,
-        purpose,
-        targetRef,
-        currentCriteriaRevision: frozenCriteria?.revision ?? null,
-        currentGateHash: frozenCriteria?.gateHash ?? null,
+    if (typeof this.engine?.acquireDeliveryPublishLock !== 'function') {
+      throw Object.assign(
+        new Error('Engine acquireDeliveryPublishLock is required before remote push'),
+        { code: 'PUBLISH_LOCK_UNAVAILABLE', status: 500, teamId: team.id, candidateId },
+      );
+    }
+
+    let releasePublishLock = null;
+    try {
+      const prepared = this.store.transaction(() => {
+        const lockRelease = this.engine.acquireDeliveryPublishLock(team.id, {
+          mode: 'remote_push',
+          label: 'pushCandidateRemote',
+        });
+        try {
+          const liveTeam = this.engine._team(team.id);
+          this._assertTeamNotCancelled(liveTeam, 'push a candidate remotely');
+          const candidate = this.store.candidate(candidateId);
+          if (!candidate || candidate.teamId !== liveTeam.id) {
+            throw new Error(`Candidate not found in team: ${candidateId}`);
+          }
+          if (candidate.status === 'verification_failed' || candidate.integrationCheck?.passed === false) {
+            throw Object.assign(
+              new Error(`Candidate ${candidate.id} failed verification checks and cannot be pushed remotely`),
+              { code: 'CANDIDATE_VERIFICATION_FAILED' },
+            );
+          }
+          const liveTasks = this.store.teamTasks(liveTeam.id);
+          this.engine?.delivery?._assertCandidateTasksCurrent?.(candidate, liveTasks);
+          const omittedTasks = this.engine?.delivery?._collectOmittedTeamTasks?.(candidate, liveTasks) ?? [];
+          if (candidate.isPartial !== true && omittedTasks.length > 0) {
+            throw Object.assign(
+              new Error(`Refusing remote push: candidate ${candidate.id} omits ${omittedTasks.length} newer team task(s). Rebuild candidate or push an intentional partial candidate.`),
+              {
+                code: 'INCOMPLETE_TEAM_DELIVERY',
+                status: 409,
+                details: { teamId: liveTeam.id, candidateId: candidate.id, omittedTasks },
+              },
+            );
+          }
+          const stream = this._getOrCreateStream(liveTeam.id, streamId, { repo: allowedRepo, stableBranch: targetBranch });
+          if (stream.repo && stream.repo.toLowerCase() !== allowedRepo.toLowerCase()) {
+            throw Object.assign(
+              new Error(`Delivery stream ${stream.id} is bound to repo "${stream.repo}", cannot write "${allowedRepo}"`),
+              { code: 'STREAM_REPO_MISMATCH' },
+            );
+          }
+          if (stream.state === 'frozen_external_drift') {
+            throw Object.assign(
+              new Error(`Delivery stream ${stream.id} is frozen due to external drift (observed head ${stream.actualRemoteHead}); resolve drift before writing`),
+              { code: 'STREAM_FROZEN_EXTERNAL_DRIFT', stream },
+            );
+          }
+          const pendingPush = (this.store.teamRemotePushIntents?.(liveTeam.id) ?? [])
+            .find(i => i.deliveryStreamId === stream.id && i.status === 'pending_remote');
+          if (pendingPush) {
+            throw Object.assign(
+              new Error(`Delivery stream ${stream.id} already has an unresolved remote push intent (${pendingPush.id}); run reconcileRemoteIntents first`),
+              { code: 'REMOTE_PUSH_IN_FLIGHT', intentId: pendingPush.id },
+            );
+          }
+          const approval = this.store.candidateApproval(approvalId);
+          const frozenCriteria = this.store.latestGoalCriteria(liveTeam.id);
+          assertApprovalValid({
+            approval,
+            candidate,
+            purpose,
+            targetRef,
+            currentCriteriaRevision: frozenCriteria?.revision ?? null,
+            currentGateHash: frozenCriteria?.gateHash ?? null,
+          });
+
+          const intent = {
+            id: `rpush-${randomUUID().slice(0, 12)}`,
+            teamId: liveTeam.id,
+            deliveryStreamId: stream.id,
+            candidateId: candidate.id,
+            approvalId: approval.id,
+            repo: allowedRepo,
+            remoteUrl: safeRemoteUrl,
+            stableBranch: targetBranch,
+            targetRef,
+            expectedOldOid: expectedOld,
+            targetOid: candidate.commitOid,
+            publisherIdentity: this.publisherIdentity,
+            status: 'pending_remote',
+            createdAt: now(),
+            updatedAt: now(),
+          };
+          this.store.saveRemotePushIntent(intent);
+          releasePublishLock = lockRelease;
+          return { candidate, stream, intent };
+        } catch (innerErr) {
+          lockRelease?.();
+          throw innerErr;
+        }
       });
 
-      const intent = {
-        id: `rpush-${randomUUID().slice(0, 12)}`,
-        teamId: team.id,
-        deliveryStreamId: stream.id,
-        candidateId: candidate.id,
-        approvalId: approval.id,
-        repo: allowedRepo,
-        remoteUrl: safeRemoteUrl,
-        stableBranch: targetBranch,
-        targetRef,
-        expectedOldOid: expectedOld,
-        targetOid: candidate.commitOid,
-        publisherIdentity: this.publisherIdentity,
-        status: 'pending_remote',
-        createdAt: now(),
-        updatedAt: now(),
-      };
-      this.store.saveRemotePushIntent(intent);
-      return { candidate, stream, intent };
-    });
+      // Git CLI lease syntax:
+      // - empty after colon means "expect ref does not exist on remote"
+      // - :<oid> means "expect remote ref equals exact <oid>" (rejects both forward drift AND ancestor rewind!)
+      const leaseSpec = expectedOld === ZERO_OID
+        ? `--force-with-lease=${targetRef}:`
+        : `--force-with-lease=${targetRef}:${expectedOld}`;
 
-    // Git CLI lease syntax:
-    // - empty after colon means "expect ref does not exist on remote"
-    // - :<oid> means "expect remote ref equals exact <oid>" (rejects both forward drift AND ancestor rewind!)
-    const leaseSpec = expectedOld === ZERO_OID
-      ? `--force-with-lease=${targetRef}:`
-      : `--force-with-lease=${targetRef}:${expectedOld}`;
+      const pushRes = await runGit(
+        ['push', leaseSpec, '--', safeRemoteUrl, `${prepared.candidate.commitOid}:${targetRef}`],
+        {
+          cwd: prepared.candidate.repoPath,
+          env: buildIsolatedPublisherEnv(publisherEnv),
+          timeoutMs: 30000,
+        },
+      );
 
-    const pushRes = await runGit(
-      ['push', leaseSpec, '--', safeRemoteUrl, `${prepared.candidate.commitOid}:${targetRef}`],
-      {
-        cwd: prepared.candidate.repoPath,
-        env: buildIsolatedPublisherEnv(publisherEnv),
-        timeoutMs: 30000,
-      },
-    );
+      if (pushRes.code !== 0) {
+        const actualRemoteHead = await lsRemoteBranchOid({
+          remoteUrl: safeRemoteUrl,
+          ref: targetRef,
+          repoPath: prepared.candidate.repoPath,
+          publisherEnv,
+        }).catch(() => null);
+        const stderr = (pushRes.stderr || '').trim();
+        const isLeaseMismatch = /stale info|rejected|non-fast-forward|failed to lock/i.test(stderr)
+          || (actualRemoteHead && actualRemoteHead !== expectedOld);
 
-    if (pushRes.code !== 0) {
-      const actualRemoteHead = await lsRemoteBranchOid({
-        remoteUrl: safeRemoteUrl,
-        ref: targetRef,
-        repoPath: prepared.candidate.repoPath,
-        publisherEnv,
-      }).catch(() => null);
-      const stderr = (pushRes.stderr || '').trim();
-      const isLeaseMismatch = /stale info|rejected|non-fast-forward|failed to lock/i.test(stderr)
-        || (actualRemoteHead && actualRemoteHead !== expectedOld);
+        return this.store.transaction(() => {
+          const intent = prepared.intent;
+          intent.status = isLeaseMismatch ? 'rejected_external_drift' : 'failed';
+          intent.actualRemoteHead = actualRemoteHead;
+          intent.error = stderr.slice(0, 1000);
+          intent.updatedAt = now();
+          this.store.saveRemotePushIntent(intent);
+
+          const stream = this._getOrCreateStream(team.id, streamId, { repo: allowedRepo, stableBranch: targetBranch });
+          if (isLeaseMismatch) {
+            stream.state = 'frozen_external_drift';
+            stream.frozenReason = `Expected old OID ${expectedOld}, but remote had ${actualRemoteHead ?? 'unknown'}`;
+            stream.actualRemoteHead = actualRemoteHead;
+            stream.updatedAt = now();
+            this.store.saveDeliveryStream(stream);
+          }
+          return {
+            ok: false,
+            code: isLeaseMismatch ? 'REMOTE_LEASE_MISMATCH_FROZEN' : 'REMOTE_PUSH_FAILED',
+            intent,
+            stream,
+            actualRemoteHead,
+            error: stderr,
+          };
+        });
+      }
 
       return this.store.transaction(() => {
         const intent = prepared.intent;
-        intent.status = isLeaseMismatch ? 'rejected_external_drift' : 'failed';
-        intent.actualRemoteHead = actualRemoteHead;
-        intent.error = stderr.slice(0, 1000);
+        intent.status = 'pushed';
+        intent.pushedAt = now();
         intent.updatedAt = now();
         this.store.saveRemotePushIntent(intent);
 
         const stream = this._getOrCreateStream(team.id, streamId, { repo: allowedRepo, stableBranch: targetBranch });
-        if (isLeaseMismatch) {
-          stream.state = 'frozen_external_drift';
-          stream.frozenReason = `Expected old OID ${expectedOld}, but remote had ${actualRemoteHead ?? 'unknown'}`;
-          stream.actualRemoteHead = actualRemoteHead;
-          stream.updatedAt = now();
-          this.store.saveDeliveryStream(stream);
-        }
-        return {
-          ok: false,
-          code: isLeaseMismatch ? 'REMOTE_LEASE_MISMATCH_FROZEN' : 'REMOTE_PUSH_FAILED',
-          intent,
-          stream,
-          actualRemoteHead,
-          error: stderr,
-        };
+        stream.repo = allowedRepo;
+        stream.stableBranch = targetBranch;
+        stream.lastConfirmedPushOid = prepared.candidate.commitOid;
+        stream.actualRemoteHead = prepared.candidate.commitOid;
+        stream.updatedAt = now();
+        this.store.saveDeliveryStream(stream);
+        return { ok: true, intent, stream };
       });
+    } finally {
+      releasePublishLock?.();
     }
-
-    return this.store.transaction(() => {
-      const intent = prepared.intent;
-      intent.status = 'pushed';
-      intent.pushedAt = now();
-      intent.updatedAt = now();
-      this.store.saveRemotePushIntent(intent);
-
-      const stream = this._getOrCreateStream(team.id, streamId, { repo: allowedRepo, stableBranch: targetBranch });
-      stream.repo = allowedRepo;
-      stream.stableBranch = targetBranch;
-      stream.lastConfirmedPushOid = prepared.candidate.commitOid;
-      stream.actualRemoteHead = prepared.candidate.commitOid;
-      stream.updatedAt = now();
-      this.store.saveDeliveryStream(stream);
-      return { ok: true, intent, stream };
-    });
   }
 
   resolveExternalDrift(teamId, { deliveryStreamId, action, newBranch = null, actor = 'maintainer' } = {}) {
@@ -358,126 +412,187 @@ export class RemoteDeliveryService {
     const markerComment = `<!-- ${INTENT_TAG_PREFIX}:${intentId} -->`;
     const bodyWithMarker = `${String(body || '').trim()}\n\n${markerComment}`.trim();
 
-    const prepared = this.store.transaction(() => {
-      const stream = this._getOrCreateStream(team.id, deliveryStreamId, { repo: allowedRepo, stableBranch: cleanHeadBranch });
-      if (stream.repo && stream.repo.toLowerCase() !== allowedRepo.toLowerCase()) {
-        throw Object.assign(
-          new Error(`Delivery stream ${stream.id} is bound to repo "${stream.repo}", cannot create PR on "${allowedRepo}"`),
-          { code: 'STREAM_REPO_MISMATCH' },
-        );
-      }
-
-      if (typeof explicitIntentId === 'string' && explicitIntentId.trim()) {
-        const priorIntent = this.store.prCreateIntent?.(intentId);
-        if (priorIntent) {
-          if (priorIntent.teamId !== team.id || priorIntent.deliveryStreamId !== stream.id || priorIntent.candidateId !== candidateId) {
-            throw Object.assign(
-              new Error(`PR intentId ${intentId} already used with different team/stream/candidate parameters`),
-              { code: 'PR_INTENT_ID_CONFLICT' },
-            );
-          }
-          if (CONFIRMED_PR_STATUSES.has(priorIntent.status)) {
-            return { replayResult: { ok: true, idempotentReplay: true, status: priorIntent.status, intent: priorIntent, stream } };
-          }
-          if (UNRESOLVED_PR_STATUSES.has(priorIntent.status)) {
-            throw Object.assign(
-              new Error(`PR create intent ${priorIntent.id} is still unresolved (${priorIntent.status}); reconcile before retrying`),
-              { code: 'PR_CREATE_INTENT_UNRESOLVED', intent: priorIntent },
-            );
-          }
-        }
-      }
-
-      const unresolvedPr = (this.store.teamPrCreateIntents?.(team.id) ?? [])
-        .find(i => i.deliveryStreamId === stream.id && UNRESOLVED_PR_STATUSES.has(i.status));
-      if (unresolvedPr) {
-        throw Object.assign(
-          new Error(`Delivery stream ${stream.id} already has an unresolved PR creation intent (${unresolvedPr.id}, status=${unresolvedPr.status}); reconcile first`),
-          { code: 'PR_CREATE_INTENT_UNRESOLVED', intent: unresolvedPr },
-        );
-      }
-
-      const candidate = this.store.candidate(candidateId);
-      if (!candidate || candidate.teamId !== team.id) throw new Error(`Candidate not found: ${candidateId}`);
-      if (stream.state === 'frozen_external_drift') {
-        throw Object.assign(new Error(`Delivery stream ${stream.id} is frozen due to external drift`), { code: 'STREAM_FROZEN_EXTERNAL_DRIFT' });
-      }
-      const approval = this.store.candidateApproval(approvalId);
-      const frozenCriteria = this.store.latestGoalCriteria(team.id);
-      assertApprovalValid({
-        approval,
-        candidate,
-        purpose: draft ? 'draft_pr' : 'request_merge',
-        targetRef: `refs/heads/${cleanHeadBranch}`,
-        currentCriteriaRevision: frozenCriteria?.revision ?? null,
-        currentGateHash: frozenCriteria?.gateHash ?? null,
-      });
-
-      const intent = {
-        id: intentId,
-        teamId: team.id,
-        deliveryStreamId: stream.id,
-        candidateId: candidate.id,
-        approvalId: approval.id,
-        repo: allowedRepo,
-        headBranch: cleanHeadBranch,
-        baseBranch: cleanBaseBranch,
-        draft: Boolean(draft),
-        expectedOid: candidate.commitOid,
-        status: 'pending_create',
-        prNumber: null,
-        prUrl: null,
-        createdAt: now(),
-        updatedAt: now(),
-      };
-      this.store.savePrCreateIntent(intent);
-      return { intent, candidate, stream };
-    });
-
-    if (prepared.replayResult) {
-      return prepared.replayResult;
+    if (typeof this.engine?.acquireDeliveryPublishLock !== 'function') {
+      throw Object.assign(
+        new Error('Engine acquireDeliveryPublishLock is required before PR creation'),
+        { code: 'PUBLISH_LOCK_UNAVAILABLE', status: 500, teamId: team.id, candidateId },
+      );
     }
 
+    let releasePublishLock = null;
     try {
-      const created = await transport.createPullRequest({
-        repo: allowedRepo,
-        head: cleanHeadBranch,
-        base: cleanBaseBranch,
-        title,
-        body: bodyWithMarker,
-        draft: Boolean(draft),
-        intentId,
-      });
-      return this.store.transaction(() => {
-        const intent = prepared.intent;
-        intent.status = 'confirmed';
-        intent.prNumber = Number(created.number);
-        intent.prUrl = String(created.html_url ?? created.url ?? '');
-        intent.updatedAt = now();
-        this.store.savePrCreateIntent(intent);
+      const prepared = this.store.transaction(() => {
+        const liveTeam = this.engine._team(team.id);
+        const stream = this._getOrCreateStream(liveTeam.id, deliveryStreamId, { repo: allowedRepo, stableBranch: cleanHeadBranch });
+        if (stream.repo && stream.repo.toLowerCase() !== allowedRepo.toLowerCase()) {
+          throw Object.assign(
+            new Error(`Delivery stream ${stream.id} is bound to repo "${stream.repo}", cannot create PR on "${allowedRepo}"`),
+            { code: 'STREAM_REPO_MISMATCH' },
+          );
+        }
 
-        const stream = this._getOrCreateStream(team.id, prepared.stream.id);
-        stream.boundPrNumber = intent.prNumber;
-        stream.updatedAt = now();
-        this.store.saveDeliveryStream(stream);
-        return { ok: true, status: 'confirmed', intent, stream };
+        if (typeof explicitIntentId === 'string' && explicitIntentId.trim()) {
+          const priorIntent = this.store.prCreateIntent?.(intentId);
+          if (priorIntent) {
+            if (priorIntent.teamId !== liveTeam.id || priorIntent.deliveryStreamId !== stream.id || priorIntent.candidateId !== candidateId) {
+              throw Object.assign(
+                new Error(`PR intentId ${intentId} already used with different team/stream/candidate parameters`),
+                { code: 'PR_INTENT_ID_CONFLICT' },
+              );
+            }
+            if (CONFIRMED_PR_STATUSES.has(priorIntent.status)) {
+              return { replayResult: { ok: true, idempotentReplay: true, status: priorIntent.status, intent: priorIntent, stream } };
+            }
+            if (UNRESOLVED_PR_STATUSES.has(priorIntent.status)) {
+              throw Object.assign(
+                new Error(`PR create intent ${priorIntent.id} is still unresolved (${priorIntent.status}); reconcile before retrying`),
+                { code: 'PR_CREATE_INTENT_UNRESOLVED', intent: priorIntent },
+              );
+            }
+          }
+        }
+
+        const lockRelease = this.engine.acquireDeliveryPublishLock(liveTeam.id, {
+          mode: draft ? 'draft_pr' : 'request_merge',
+          label: 'createPullRequestIdempotent',
+        });
+        try {
+          this._assertTeamNotCancelled(this.engine._team(liveTeam.id), 'create a pull request');
+
+          const unresolvedPr = (this.store.teamPrCreateIntents?.(liveTeam.id) ?? [])
+            .find(i => i.deliveryStreamId === stream.id && UNRESOLVED_PR_STATUSES.has(i.status));
+          if (unresolvedPr) {
+            throw Object.assign(
+              new Error(`Delivery stream ${stream.id} already has an unresolved PR creation intent (${unresolvedPr.id}, status=${unresolvedPr.status}); reconcile first`),
+              { code: 'PR_CREATE_INTENT_UNRESOLVED', intent: unresolvedPr },
+            );
+          }
+
+          const candidate = this.store.candidate(candidateId);
+          if (!candidate || candidate.teamId !== liveTeam.id) throw new Error(`Candidate not found: ${candidateId}`);
+          if (candidate.status === 'verification_failed' || candidate.integrationCheck?.passed === false) {
+            throw Object.assign(
+              new Error(`Candidate ${candidate.id} failed verification checks and cannot open a pull request`),
+              { code: 'CANDIDATE_VERIFICATION_FAILED' },
+            );
+          }
+          const liveTasks = this.store.teamTasks(liveTeam.id);
+          this.engine?.delivery?._assertCandidateTasksCurrent?.(candidate, liveTasks);
+          const omittedTasks = this.engine?.delivery?._collectOmittedTeamTasks?.(candidate, liveTasks) ?? [];
+          if (candidate.isPartial !== true && omittedTasks.length > 0) {
+            throw Object.assign(
+              new Error(`Refusing PR creation: candidate ${candidate.id} omits ${omittedTasks.length} newer team task(s). Rebuild candidate or open an intentional partial candidate.`),
+              {
+                code: 'INCOMPLETE_TEAM_DELIVERY',
+                status: 409,
+                details: { teamId: liveTeam.id, candidateId: candidate.id, omittedTasks },
+              },
+            );
+          }
+          if (stream.state === 'frozen_external_drift') {
+            throw Object.assign(new Error(`Delivery stream ${stream.id} is frozen due to external drift`), { code: 'STREAM_FROZEN_EXTERNAL_DRIFT' });
+          }
+          const approval = this.store.candidateApproval(approvalId);
+          const frozenCriteria = this.store.latestGoalCriteria(liveTeam.id);
+          assertApprovalValid({
+            approval,
+            candidate,
+            purpose: draft ? 'draft_pr' : 'request_merge',
+            targetRef: `refs/heads/${cleanHeadBranch}`,
+            currentCriteriaRevision: frozenCriteria?.revision ?? null,
+            currentGateHash: frozenCriteria?.gateHash ?? null,
+          });
+          if (!draft) {
+            const signoffs = this.store.criteriaSignoffs(liveTeam.id);
+            const checkEvidence = this.engine?.delivery?._buildCheckEvidence?.(candidate.integrationCheck, frozenCriteria, null, { candidate, tasks: liveTasks }) ?? {};
+            const liveEval = evaluateGoalCriteria({
+              frozenCriteria,
+              candidate,
+              tasks: liveTasks,
+              checkEvidence,
+              signoffs,
+            });
+            if (!liveEval.goalPassed) {
+              throw Object.assign(
+                new Error(`Candidate ${candidate.id} has unsatisfied mandatory goal criteria and cannot request merge`),
+                { code: 'GOAL_CRITERIA_NOT_MET', status: 409, details: { missingMandatory: liveEval.missingMandatory, unmappedSegments: liveEval.unmappedSegments } },
+              );
+            }
+          }
+
+          const intent = {
+            id: intentId,
+            teamId: liveTeam.id,
+            deliveryStreamId: stream.id,
+            candidateId: candidate.id,
+            approvalId: approval.id,
+            repo: allowedRepo,
+            headBranch: cleanHeadBranch,
+            baseBranch: cleanBaseBranch,
+            draft: Boolean(draft),
+            expectedOid: candidate.commitOid,
+            status: 'pending_create',
+            prNumber: null,
+            prUrl: null,
+            createdAt: now(),
+            updatedAt: now(),
+          };
+          this.store.savePrCreateIntent(intent);
+          releasePublishLock = lockRelease;
+          return { intent, candidate, stream };
+        } catch (innerErr) {
+          lockRelease?.();
+          throw innerErr;
+        }
       });
-    } catch (err) {
-      return this.store.transaction(() => {
-        const intent = prepared.intent;
-        intent.status = 'receipt_unknown';
-        intent.error = err.message;
-        intent.updatedAt = now();
-        this.store.savePrCreateIntent(intent);
-        return {
-          ok: false,
-          status: 'receipt_unknown',
-          retryBlocked: true,
-          intent,
-          error: err.message,
-          nextStep: 'Run reconcileRemoteIntents to inspect GitHub read-only before deciding next action.',
-        };
-      });
+
+      if (prepared.replayResult) {
+        return prepared.replayResult;
+      }
+
+      try {
+        const created = await transport.createPullRequest({
+          repo: allowedRepo,
+          head: cleanHeadBranch,
+          base: cleanBaseBranch,
+          title,
+          body: bodyWithMarker,
+          draft: Boolean(draft),
+          intentId,
+        });
+        return this.store.transaction(() => {
+          const intent = prepared.intent;
+          intent.status = 'confirmed';
+          intent.prNumber = Number(created.number);
+          intent.prUrl = String(created.html_url ?? created.url ?? '');
+          intent.updatedAt = now();
+          this.store.savePrCreateIntent(intent);
+
+          const stream = this._getOrCreateStream(team.id, prepared.stream.id);
+          stream.boundPrNumber = intent.prNumber;
+          stream.updatedAt = now();
+          this.store.saveDeliveryStream(stream);
+          return { ok: true, status: 'confirmed', intent, stream };
+        });
+      } catch (err) {
+        return this.store.transaction(() => {
+          const intent = prepared.intent;
+          intent.status = 'receipt_unknown';
+          intent.error = err.message;
+          intent.updatedAt = now();
+          this.store.savePrCreateIntent(intent);
+          return {
+            ok: false,
+            status: 'receipt_unknown',
+            retryBlocked: true,
+            intent,
+            error: err.message,
+            nextStep: 'Run reconcileRemoteIntents to inspect GitHub read-only before deciding next action.',
+          };
+        });
+      }
+    } finally {
+      releasePublishLock?.();
     }
   }
 
@@ -663,6 +778,33 @@ export class RemoteDeliveryService {
       const candidate = this.store.candidate(candidateId);
       if (!candidate || candidate.teamId !== team.id) {
         throw new Error(`Candidate not found in team: ${candidateId}`);
+      }
+
+      const liveTeam = this.engine._team(team.id);
+      if (liveTeam.control === 'cancel') {
+        const eventRecord = {
+          dedupeKey,
+          teamId: liveTeam.id,
+          deliveryStreamId,
+          candidateId,
+          repo,
+          prNumber: prNumber ?? null,
+          headSha,
+          checkSignature,
+          failureSummary: String(failureSummary ?? ''),
+          revisionTaskId: null,
+          teamCancelled: true,
+          at: now(),
+        };
+        this.store.saveRemoteEvent(eventRecord);
+        return {
+          dedupedEvent: false,
+          createdNewRevision: false,
+          reusedActiveRevision: false,
+          revisionTaskId: null,
+          teamCancelled: true,
+          event: eventRecord,
+        };
       }
 
       // Check active revision uniqueness scoped to (deliveryStreamId, candidateId), independent of checkSignature!
